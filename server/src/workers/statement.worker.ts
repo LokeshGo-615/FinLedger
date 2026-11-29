@@ -1,13 +1,17 @@
 import { Worker } from "bullmq";
 
 import { createQueueConnection } from "../config/queueRedis.js";
-import { QUEUE_NAMES, JOB_NAMES } from "../queues/queue.names.js";
 
-import { Statement } from "../modules/statements/statement.model.js";
+import {
+  QUEUE_NAMES,
+  JOB_NAMES,
+} from "../queues/queue.names.js";
 
 import {
   generateStatement,
 } from "../modules/statements/statement.service.js";
+
+import { logger } from "../utils/logger.js";
 
 interface StatementJob {
   statementId: string;
@@ -24,30 +28,14 @@ export function createStatementWorker() {
         throw new Error("Unsupported statement job");
       }
 
-      try {
-        await generateStatement(job.data.statementId);
-      } catch (error) {
-        const finalAttempt =
-          job.attemptsMade + 1 >=
-          (job.opts.attempts ?? 1);
+      const finalAttempt =
+        job.attemptsMade + 1 >=
+        (job.opts.attempts ?? 1);
 
-        if (finalAttempt) {
-          await Statement.updateOne(
-            {
-              _id: job.data.statementId,
-              status: { $in: ["PENDING", "PROCESSING"] },
-            },
-            {
-              $set: {
-                status: "FAILED",
-                error: "Statement generation failed",
-              },
-            }
-          );
-        }
-
-        throw error;
-      }
+      await generateStatement(
+        job.data.statementId,
+        finalAttempt,
+      );
     },
 
     {
@@ -57,15 +45,29 @@ export function createStatementWorker() {
   );
 
   worker.on("completed", job => {
-    console.log(`Statement job completed: ${job.id}`);
+    logger.info(
+      {
+        jobId: job.id,
+        statementId: job.data.statementId,
+      },
+      "Statement queue job completed"
+    );
   });
 
   worker.on("failed", job => {
-    console.error(`Statement job failed: ${job?.id}`);
+    logger.warn(
+      {
+        jobId: job?.id,
+        statementId: job?.data.statementId,
+        attemptsMade: job?.attemptsMade,
+        maxAttempts: job?.opts.attempts ?? 1,
+      },
+      "Statement job failed"
+    );
   });
 
   worker.on("error", () => {
-    console.error("Statement worker error");
+    logger.error("Statement worker error");
   });
 
   return {
@@ -74,6 +76,8 @@ export function createStatementWorker() {
     async close() {
       try {
         await worker.close();
+
+        logger.info("Statement worker closed");
       } finally {
         connection.disconnect();
       }

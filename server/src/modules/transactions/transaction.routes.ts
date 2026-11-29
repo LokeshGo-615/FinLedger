@@ -13,6 +13,7 @@ import {
   transferController,
   getTransactionHistoryController,
   getTransactionByIdController,
+  reconcileTransactionController,
 } from "./transaction.controller.js";
 
 const router = Router();
@@ -40,6 +41,12 @@ router.post(
 router.get(
   "/",
   getTransactionHistoryController
+);
+
+router.get(
+  "/reconcile",
+  transactionRateLimiter,
+  reconcileTransactionController
 );
 
 router.get(

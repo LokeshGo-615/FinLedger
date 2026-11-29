@@ -49,6 +49,7 @@ function createLimiter(options: LimiterOptions) {
         statusCode: 429,
         message:
           "Too many requests. Please try again later.",
+           requestId: res.getHeader("X-Request-ID"),
       });
     },
   });
@@ -68,6 +69,12 @@ export const authRateLimiter = createLimiter({
 
 export const transactionRateLimiter = createLimiter({
   scope: "transactions",
+  windowMs: 60 * 1000,
+  limit: 30,
+});
+
+export const refreshRateLimiter = createLimiter({
+  scope: "refresh",
   windowMs: 60 * 1000,
   limit: 30,
 });

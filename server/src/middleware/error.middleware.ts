@@ -1,56 +1,98 @@
-import type {
-  ErrorRequestHandler
-} from "express";
-
+import type { ErrorRequestHandler } from "express";
 import { ZodError } from "zod";
-import { env } from "../config/env.js";
+
 import { ApiError } from "../utils/ApiError.js";
+import { logger } from "../utils/logger.js";
 
 export const errorHandler: ErrorRequestHandler = (
   error: unknown,
-  _req,
+  req,
   res,
-  _next
+  next
 ) => {
-  if (error instanceof ZodError) {
-    res.status(400).json({
+  if (res.headersSent) {
+    next(error);
+    return;
+  }
+
+  const requestId = res.getHeader("X-Request-ID");
+
+  const respond = (
+    statusCode: number,
+    message: string,
+    errors?: unknown[]
+  ) => {
+    res.status(statusCode).json({
       success: false,
-      message: "Validation failed",
-      errors: error.issues.map((issue) => ({
+      statusCode,
+      message,
+      requestId,
+      ...(errors ? { errors } : {}),
+    });
+  };
+
+  if (error instanceof ZodError) {
+    respond(
+      400,
+      "Validation failed",
+      error.issues.map(issue => ({
         path: issue.path.join("."),
         message: issue.message,
-      })),
-    });
+      }))
+    );
+
     return;
   }
 
   if (error instanceof ApiError) {
-    res.status(error.statusCode).json({
-      success: false,
-      message: error.message,
-    });
+    if (error.statusCode >= 500) {
+      logger.error(
+        {
+          requestId,
+          method: req.method,
+          statusCode: error.statusCode,
+        },
+        "Application error"
+      );
+    }
+
+    respond(error.statusCode, error.message);
     return;
   }
 
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    error.code === 11000
-  ) {
-    res.status(409).json({
-      success: false,
-      message: "Resource already exists",
-    });
-    return;
+  if (typeof error === "object" && error !== null) {
+    const details = error as {
+      code?: number;
+      type?: string;
+    };
+
+    if (details.code === 11000) {
+      respond(409, "Resource already exists");
+      return;
+    }
+
+    if (details.type === "entity.parse.failed") {
+      respond(400, "Invalid JSON request body");
+      return;
+    }
+
+    if (details.type === "entity.too.large") {
+      respond(413, "Request body too large");
+      return;
+    }
   }
 
-  if (env.NODE_ENV !== "test") {
-    console.error("Unhandled server error", error);
-  }
+  logger.error(
+    {
+      requestId,
+      method: req.method,
+      errorType:
+        error instanceof Error
+          ? error.name
+          : "UnknownError",
+    },
+    "Unhandled server error"
+  );
 
-  res.status(500).json({
-    success: false,
-    message: "Internal server error",
-  });
+  respond(500, "Internal server error");
 };

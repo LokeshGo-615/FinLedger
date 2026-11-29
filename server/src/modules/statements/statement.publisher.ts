@@ -29,39 +29,56 @@ async function publishStatements() {
 
       if (!job) {
         await enqueueStatement({ statementId });
-        continue;
-      }
+      } else {
+        const state = await job.getState();
 
-      const state = await job.getState();
-
-      if (state === "failed") {
-        await Statement.updateOne(
-          {
-            _id: statementId,
-            status: { $in: ["PENDING", "PROCESSING"] },
-          },
-          {
-            $set: {
-              status: "FAILED",
-              error: "Statement retry limit reached",
+        if (state === "failed") {
+          await Statement.updateOne(
+            {
+              _id: statementId,
+              status: {
+                $in: ["PENDING", "PROCESSING"],
+              },
             },
+            {
+              $set: {
+                status: "FAILED",
+                error: "Statement retry limit reached",
+              },
+            }
+          );
+        }
+
+        if (state === "completed") {
+          const pending = await Statement.exists({
+            _id: statementId,
+            status: {
+              $in: ["PENDING", "PROCESSING"],
+            },
+          });
+
+          if (pending) {
+            await job.remove();
+            await enqueueStatement({ statementId });
           }
-        );
-      }
-
-      if (state === "completed") {
-        const pending = await Statement.exists({
-          _id: statementId,
-          status: { $in: ["PENDING", "PROCESSING"] },
-        });
-
-        if (pending) {
-          await job.remove();
-          await enqueueStatement({ statementId });
         }
       }
     } catch {
       console.warn("Statement publishing failed");
+    } finally {
+      await Statement.updateOne(
+        {
+          _id: statementId,
+          status: {
+            $in: ["PENDING", "PROCESSING"],
+          },
+        },
+        {
+          $set: {
+            updatedAt: new Date(),
+          },
+        }
+      );
     }
   }
 }

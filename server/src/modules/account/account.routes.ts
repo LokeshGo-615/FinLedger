@@ -27,10 +27,6 @@ router.post(
 );
 
 
-
-// Create account
-router.post("/", createBankAccount);
-
 // Get all accounts
 router.get("/", getMyAccounts);
 

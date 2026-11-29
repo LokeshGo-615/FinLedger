@@ -1,166 +1,143 @@
-import { useNavigate } from "react-router-dom";
-import { toast } from "sonner";
+import { Link } from "react-router-dom";
 
 import {
-  ShieldCheck,
-  LogOut,
-  UserRound,
-  Mail,
-  Fingerprint,
-  Loader2,
+  Wallet,
+  ArrowDownLeft,
+  ArrowUpRight,
+  ArrowLeftRight,
+  Plus,
+  ArrowRight,
+  Landmark,
 } from "lucide-react";
 
 import { useAuthStore } from "../../store/auth.store";
-import { getApiErrorMessage } from "../../utils/apiError";
+import { useDashboard } from "../../hooks/useAnalytics";
+import { formatCurrency } from "../../utils/currency";
+
+import { StatCard } from "../../components/dashboard/StatCard";
+import { CashFlowChart } from "../../components/dashboard/CashFlowChart";
+import { AccountDistribution } from "../../components/dashboard/AccountDistribution";
+import { RecentTransactions } from "../../components/dashboard/RecentTransactions";
+
+import {
+  LoadingState,
+  ErrorState,
+} from "../../components/dashboard/DashboardUI";
 
 export function DashboardPage() {
-  const navigate = useNavigate();
+  const user = useAuthStore(state => state.user);
+  const query = useDashboard();
 
-  const user = useAuthStore(
-    (state) => state.user
-  );
+  if (query.isPending) {
+    return <LoadingState />;
+  }
 
-  const logout = useAuthStore(
-    (state) => state.logout
-  );
+  if (query.isError || !query.data) {
+    return <ErrorState retry={() => void query.refetch()} />;
+  }
 
-  const isLoading = useAuthStore(
-    (state) => state.isLoading
-  );
-
-  // Logout handler
-  const handleLogout = async () => {
-    if (isLoading) return;
-
-    try {
-      await logout();
-
-      toast.success("Logged out successfully");
-
-      navigate("/login", {
-        replace: true,
-      });
-
-    } catch (error) {
-      toast.error(
-        getApiErrorMessage(error)
-      );
-    }
-  };
+  const data = query.data;
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background px-6 text-foreground">
+    <div className="space-y-7">
 
-      <div className="w-full max-w-xl rounded-3xl border border-border bg-surface p-8 shadow-sm sm:p-10">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="text-xs font-semibold uppercase tracking-widest text-primary">
+            Financial workspace
+          </p>
 
-        {/* Authentication status */}
-        <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-primary/10">
-          <ShieldCheck
-            size={32}
-            className="text-primary"
-          />
+          <h2 className="mt-2 font-heading text-3xl font-extrabold tracking-tight sm:text-4xl">
+            Welcome back, {user?.fullName?.split(" ")[0]}.
+          </h2>
+
+          <p className="mt-2 text-sm text-muted">
+            Here's an overview of your finances.
+          </p>
         </div>
 
-        {/* Welcome message */}
-        <h1 className="mt-6 font-heading text-3xl font-semibold tracking-tight">
-          Welcome, {user?.fullName}.
-        </h1>
-
-        <p className="mt-3 text-sm leading-relaxed text-muted">
-          Your authentication session is active.
-          Welcome to the FinLedger dashboard.
-        </p>
-
-        {/* User information */}
-        <div className="mt-8 space-y-5 rounded-2xl border border-border p-5">
-
-          <div className="flex items-center gap-4">
-            <UserRound
-              size={20}
-              className="text-primary"
-            />
-
-            <div>
-              <p className="text-xs text-muted">
-                Full name
-              </p>
-
-              <p className="mt-1 text-sm font-medium">
-                {user?.fullName}
-              </p>
-            </div>
-          </div>
-
-          <div className="h-px bg-border" />
-
-          <div className="flex items-center gap-4">
-            <Mail
-              size={20}
-              className="text-primary"
-            />
-
-            <div>
-              <p className="text-xs text-muted">
-                Email address
-              </p>
-
-              <p className="mt-1 text-sm font-medium">
-                {user?.email}
-              </p>
-            </div>
-          </div>
-
-          <div className="h-px bg-border" />
-
-          <div className="flex items-center gap-4">
-            <Fingerprint
-              size={20}
-              className="text-primary"
-            />
-
-            <div>
-              <p className="text-xs text-muted">
-                Account role
-              </p>
-
-              <span className="mt-1 inline-flex rounded-full bg-primary/10 px-3 py-1 text-xs font-semibold text-primary">
-                {user?.role}
-              </span>
-            </div>
-          </div>
-
-        </div>
-
-        {/* Logout button */}
-        <button
-          type="button"
-          onClick={handleLogout}
-          disabled={isLoading}
-          className="mt-8 flex h-12 w-full items-center justify-center gap-2 rounded-xl border border-red-500/20 bg-red-500/10 text-sm font-semibold text-red-500 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+        <Link
+          to="/dashboard/accounts"
+          className="flex items-center gap-2 rounded-xl bg-primary px-5 py-3 text-sm font-semibold text-primary-foreground"
         >
-          {isLoading ? (
-            <>
-              <Loader2
-                size={18}
-                className="animate-spin"
-              />
-
-              Signing out...
-            </>
-          ) : (
-            <>
-              <LogOut size={18} />
-
-              Sign out
-            </>
-          )}
-        </button>
-
-        <p className="mt-6 text-center text-xs text-muted">
-          FinLedger · Authentication testing dashboard
-        </p>
-
+          <Plus size={18} />
+          New account
+        </Link>
       </div>
+
+      <div className="relative overflow-hidden rounded-3xl bg-[#193D23] p-7 text-white sm:p-9">
+        <div className="absolute -right-20 -top-32 size-80 rounded-full border-[50px] border-white/5" />
+        <div className="absolute -bottom-40 right-20 size-80 rounded-full border-[50px] border-white/5" />
+
+        <div className="relative">
+          <div className="flex items-center gap-2 text-sm text-white/70">
+            <Wallet size={18} />
+            Total available balance
+          </div>
+
+          <h3 className="mt-5 break-words font-heading text-4xl font-extrabold tracking-tight sm:text-5xl">
+            {formatCurrency(data.totalBalance)}
+          </h3>
+
+          <p className="mt-3 text-sm text-white/60">
+            Across {data.totalAccounts} accounts · Virtual INR
+          </p>
+
+          <div className="mt-8 flex flex-wrap gap-3">
+            <Link
+              to="/dashboard/transfer?mode=deposit"
+              className="flex items-center gap-2 rounded-xl bg-[#9EF494] px-5 py-3 text-sm font-bold text-[#17291B]"
+            >
+              <Plus size={18} />
+              Add demo funds
+            </Link>
+
+            <Link
+              to="/dashboard/transfer"
+              className="flex items-center gap-2 rounded-xl border border-white/20 px-5 py-3 text-sm font-semibold"
+            >
+              Transfer <ArrowRight size={17} />
+            </Link>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <StatCard
+          title="Monthly inflow"
+          value={formatCurrency(data.inflow)}
+          description="Money received this month"
+          icon={ArrowDownLeft}
+        />
+
+        <StatCard
+          title="Monthly outflow"
+          value={formatCurrency(data.outflow)}
+          description="Money sent this month"
+          icon={ArrowUpRight}
+        />
+
+        <StatCard
+          title="Net cash flow"
+          value={formatCurrency(data.netCashFlow)}
+          description="Inflow minus outflow"
+          icon={ArrowLeftRight}
+        />
+
+        <StatCard
+          title="Active accounts"
+          value={String(data.activeAccounts)}
+          description={`${data.totalTransactions} total transactions`}
+          icon={Landmark}
+        />
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <CashFlowChart />
+        <AccountDistribution />
+      </div>
+
+      <RecentTransactions />
     </div>
   );
 }

@@ -1,0 +1,7056 @@
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\app.ts
+========================================
+
+import express from "express";
+import cors from "cors";
+import helmet from "helmet";
+import cookieParser from "cookie-parser";
+import analyticsRoutes from "./modules/analytics/analytics.routes.js";
+import { env } from "./config/env.js";
+import statementRoutes from "./modules/statements/statement.routes.js";
+import authRoutes from "./modules/auth/auth.routes.js";
+import accountRoutes from "./modules/account/account.routes.js";
+import transactionRoutes from "./modules/transactions/transaction.routes.js";
+import notificationRoutes from "./modules/notifications/notification.routes.js";
+
+import { ApiResponse } from "./utils/ApiResponse.js";
+import { ApiError } from "./utils/ApiError.js";
+import { errorHandler } from "./middleware/error.middleware.js";
+
+import { globalRateLimiter } from "./middleware/distributedRateLimit.js";
+
+const app = express();
+
+app.use(helmet());
+
+app.use(
+  cors({
+    origin: env.CLIENT_URL,
+    credentials: true,
+
+    methods: [
+      "GET",
+      "POST",
+      "PUT",
+      "PATCH",
+      "DELETE",
+      "OPTIONS",
+    ],
+
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "Idempotency-Key",
+    ],
+  })
+);
+
+app.use(express.json({ limit: "10kb" }));
+
+app.use(cookieParser());
+
+app.get("/api/v1/health", (_req, res) => {
+  res.status(200).json(
+    new ApiResponse(
+      200,
+      { timestamp: new Date().toISOString() },
+      "FinLedger API is running"
+    )
+  );
+});
+
+// Rate limiter must run before protected API routes.
+app.use("/api/v1", globalRateLimiter);
+
+app.use("/api/v1/auth", authRoutes);
+app.use("/api/v1/accounts", accountRoutes);
+app.use("/api/v1/transactions", transactionRoutes);
+app.use("/api/v1/notifications", notificationRoutes);
+app.use("/api/v1/statements", statementRoutes);
+app.use("/api/v1/analytics", analyticsRoutes);
+
+app.use((_req, _res, next) => {
+  next(new ApiError(404, "Route not found"));
+});
+
+app.use(errorHandler);
+
+export default app;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\server.ts
+========================================
+
+import process from "node:process";
+import mongoose from "mongoose";
+
+import type { Server } from "node:http";
+
+import { env } from "./config/env.js";
+import { connectDatabase } from "./config/database.js";
+
+import {
+  connectRedis,
+  disconnectRedis,
+} from "./config/redis.js";
+
+import { OutboxEvent } from "./modules/outbox/outbox.model.js";
+
+let server: Server | undefined;
+let shuttingDown = false;
+
+async function shutdown(exitCode = 0) {
+  if (shuttingDown) return;
+
+  shuttingDown = true;
+
+  console.log("Shutting down FinLedger server...");
+
+  const timeout = setTimeout(() => {
+    process.exit(1);
+  }, 30_000);
+
+  timeout.unref();
+
+  try {
+    if (server) {
+      await new Promise<void>((resolve, reject) => {
+        server!.close(error => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    }
+
+    await disconnectRedis();
+
+    await mongoose.disconnect();
+
+    process.exitCode = exitCode;
+
+  } catch {
+    process.exitCode = 1;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function startServer(): Promise<void> {
+  await connectDatabase();
+
+  await OutboxEvent.init();
+
+  if (env.REDIS_ENABLED) {
+    const ready = await connectRedis();
+
+    if (!ready) {
+      throw new Error("Redis startup check failed");
+    }
+
+    console.log("Redis is ready");
+  }
+
+  // Import app after Redis initialization.
+  const { default: app } = await import("./app.js");
+
+  server = app.listen(env.PORT, () => {
+    console.log(
+      `FinLedger server running on port ${env.PORT}`
+    );
+  });
+
+  server.on("error", () => {
+    console.error("HTTP server error");
+    void shutdown(1);
+  });
+}
+
+process.once("SIGINT", () => {
+  void shutdown();
+});
+
+process.once("SIGTERM", () => {
+  void shutdown();
+});
+
+void startServer().catch(() => {
+  console.error("Server startup failed");
+  void shutdown(1);
+});
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\config\database.ts
+========================================
+
+import mongoose from "mongoose";
+import { env } from "./env.js";
+
+export const connectDatabase = async (): Promise<void> => {
+  const connection = await mongoose.connect(
+    env.MONGODB_URI
+  );
+
+  console.log(
+    `MongoDB connected: ${connection.connection.host}`
+  );
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\config\env.ts
+========================================
+
+import dotenv from "dotenv";
+import { z } from "zod";
+import process from "node:process";
+
+dotenv.config({
+  path: process.env.NODE_ENV === "test"
+    ? ".env.test"
+    : ".env",
+});
+
+const envSchema = z.object({
+  PORT: z.coerce.number().int().min(1).max(65535).default(5000),
+
+  NODE_ENV: z.enum([
+    "development",
+    "production",
+    "test",
+  ]).default("development"),
+
+  MONGODB_URI: z.string().min(1),
+
+  CLIENT_URL: z.string().url(),
+
+  JWT_ACCESS_SECRET: z.string().min(32),
+
+  JWT_REFRESH_SECRET: z.string().min(32),
+
+  REDIS_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform(value => value === "true"),
+
+  REDIS_URL: z.string().url().optional(),
+
+  QUEUE_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform(value => value === "true"),
+
+  QUEUE_REDIS_URL: z.string().url().optional(),
+
+}).superRefine((data, ctx) => {
+  if (data.REDIS_ENABLED && !data.REDIS_URL) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["REDIS_URL"],
+      message: "Redis URL is required when Redis is enabled",
+    });
+  }
+
+  if (data.QUEUE_ENABLED && !data.QUEUE_REDIS_URL) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["QUEUE_REDIS_URL"],
+      message: "Queue Redis URL is required when queues are enabled",
+    });
+  }
+});
+
+const result = envSchema.safeParse(process.env);
+
+if (!result.success) {
+  console.error(
+    "Invalid environment variables:",
+    result.error.flatten().fieldErrors
+  );
+
+  process.exit(1);
+}
+
+export const env = result.data;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\config\queueRedis.ts
+========================================
+import { Redis } from "ioredis";
+import { env } from "./env.js";
+
+export function createQueueConnection(
+  isWorker = false
+): Redis {
+  if (!env.QUEUE_ENABLED || !env.QUEUE_REDIS_URL) {
+    throw new Error("Queue Redis is not configured");
+  }
+
+  const connection = new Redis(env.QUEUE_REDIS_URL, {
+    maxRetriesPerRequest: isWorker ? null : 1,
+    enableOfflineQueue: isWorker,
+    connectTimeout: 5000,
+    retryStrategy(times) {
+      return Math.min(times * 200, 3000);
+    },
+  });
+
+  connection.on("error", () => {
+    console.warn("Queue Redis connection error");
+  });
+
+  return connection;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\config\redis.ts
+========================================
+
+import { Redis } from "ioredis";
+import { env } from "./env.js";
+
+let redis: Redis | null = null;
+
+export function getRedis(): Redis | null {
+  if (!env.REDIS_ENABLED) {
+    return null;
+  }
+
+  if (!env.REDIS_URL) {
+    return null;
+  }
+
+  if (redis) {
+    return redis;
+  }
+
+  redis = new Redis(env.REDIS_URL, {
+    lazyConnect: true,
+
+    connectTimeout: 5000,
+    commandTimeout: 2000,
+
+    maxRetriesPerRequest: 1,
+    enableOfflineQueue: false,
+
+    retryStrategy(times) {
+      return Math.min(times * 200, 3000);
+    },
+  });
+
+  redis.on("ready", () => {
+    console.log("Redis connected successfully");
+  });
+
+  redis.on("error", () => {
+    console.warn("Redis connection unavailable");
+  });
+
+  redis.on("reconnecting", () => {
+    console.warn("Redis reconnecting...");
+  });
+
+  return redis;
+}
+
+export async function connectRedis(): Promise<boolean> {
+  const client = getRedis();
+
+  if (!client) {
+    return false;
+  }
+
+  try {
+    if (client.status === "wait") {
+      await client.connect();
+    }
+
+    if (client.status !== "ready") {
+      return false;
+    }
+
+    const response = await client.ping();
+
+    return response === "PONG";
+  } catch {
+    console.warn("Redis startup check failed");
+
+    return false;
+  }
+}
+
+export async function disconnectRedis(): Promise<void> {
+  if (!redis) return;
+
+  try {
+    if (redis.status === "ready") {
+      await redis.quit();
+    } else {
+      redis.disconnect();
+    }
+  } catch {
+    redis.disconnect();
+  } finally {
+    redis = null;
+  }
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\middleware\auth.middleware.ts
+========================================
+import mongoose from "mongoose";
+
+import { User } from "../modules/users/user.model.js";
+import { UserStatus } from "../modules/users/user.types.js";
+
+import { ApiError } from "../utils/ApiError.js";
+import { asyncHandler } from "../utils/asyncHandler.js";
+import { verifyAccessToken } from "../utils/jwt.js";
+
+export const authenticate = asyncHandler(
+  async (req, _res, next) => {
+    const authorization = req.headers.authorization;
+
+    if (!authorization?.startsWith("Bearer ")) {
+      throw new ApiError(401, "Access token required");
+    }
+
+    const token = authorization.slice(7);
+
+    const decoded = (() => {
+      try {
+        return verifyAccessToken(token);
+      } catch {
+        throw new ApiError(
+          401,
+          "Invalid or expired access token"
+        );
+      }
+    })();
+
+    if (
+      typeof decoded === "string" ||
+      typeof decoded.sub !== "string" ||
+      !mongoose.isValidObjectId(decoded.sub)
+    ) {
+      throw new ApiError(401, "Invalid access token");
+    }
+
+    const user = await User.findById(decoded.sub);
+
+    if (!user) {
+      throw new ApiError(401, "User not found");
+    }
+
+    if (user.status !== UserStatus.ACTIVE) {
+      throw new ApiError(403, "Account is suspended");
+    }
+
+    req.user = {
+      id: user._id.toString(),
+      email: user.email,
+      role: user.role
+    };
+
+    next();
+  }
+);
+
+import type { RequestHandler } from "express";
+
+export const authorize = (
+  ...allowedRoles: string[]
+): RequestHandler => {
+  return (req, _res, next) => {
+    if (!req.user) {
+      return next(
+        new ApiError(401, "Authentication required")
+      );
+    }
+
+    if (!allowedRoles.includes(req.user.role)) {
+      return next(
+        new ApiError(
+          403,
+          "You do not have permission to perform this action"
+        )
+      );
+    }
+
+    next();
+  };
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\middleware\distributedRateLimit.ts
+========================================
+
+import { rateLimit } from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
+
+import { getRedis } from "../config/redis.js";
+import { CacheKeys } from "../utils/cacheKeys.js";
+
+interface LimiterOptions {
+  scope: string;
+  windowMs: number;
+  limit: number;
+}
+
+function createLimiter(options: LimiterOptions) {
+  const redis = getRedis();
+
+  return rateLimit({
+    windowMs: options.windowMs,
+
+    limit: options.limit,
+    
+
+    standardHeaders: "draft-7",
+
+    legacyHeaders: false,
+
+    // Optional Redis failure must not silently
+    // disable request limiting.
+    passOnStoreError: false,
+    skip: () => process.env.NODE_ENV === "test",
+
+    ...(redis
+      ? {
+          store: new RedisStore({
+            prefix: CacheKeys.rateLimit(options.scope),
+
+            sendCommand: (...args: string[]) =>
+              redis.call(
+                args[0]!,
+                ...args.slice(1)
+              ) as any,
+          }),
+        }
+      : {}),
+
+    handler: (_req, res) => {
+      res.status(429).json({
+        success: false,
+        statusCode: 429,
+        message:
+          "Too many requests. Please try again later.",
+      });
+    },
+  });
+}
+
+export const globalRateLimiter = createLimiter({
+  scope: "global",
+  windowMs: 15 * 60 * 1000,
+  limit: 300,
+});
+
+export const authRateLimiter = createLimiter({
+  scope: "auth",
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+});
+
+export const transactionRateLimiter = createLimiter({
+  scope: "transactions",
+  windowMs: 60 * 1000,
+  limit: 30,
+});
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\middleware\error.middleware.ts
+========================================
+import type {
+  ErrorRequestHandler
+} from "express";
+
+import { ZodError } from "zod";
+import { env } from "../config/env.js";
+import { ApiError } from "../utils/ApiError.js";
+
+export const errorHandler: ErrorRequestHandler = (
+  error: unknown,
+  _req,
+  res,
+  _next
+) => {
+  if (error instanceof ZodError) {
+    res.status(400).json({
+      success: false,
+      message: "Validation failed",
+      errors: error.issues.map((issue) => ({
+        path: issue.path.join("."),
+        message: issue.message,
+      })),
+    });
+    return;
+  }
+
+  if (error instanceof ApiError) {
+    res.status(error.statusCode).json({
+      success: false,
+      message: error.message,
+    });
+    return;
+  }
+
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === 11000
+  ) {
+    res.status(409).json({
+      success: false,
+      message: "Resource already exists",
+    });
+    return;
+  }
+
+  if (env.NODE_ENV !== "test") {
+    console.error("Unhandled server error", error);
+  }
+
+  res.status(500).json({
+    success: false,
+    message: "Internal server error",
+  });
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\middleware\rateLimit.middleware.ts
+========================================
+import { rateLimit } from "express-rate-limit";
+
+export const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+
+  message: {
+    success: false,
+    message: "Too many authentication attempts. Try again later."
+  }
+});
+
+export const refreshLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+
+  message: {
+    success: false,
+    message: "Too many refresh requests."
+  }
+});
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\middleware\requestLogger.middleware.ts
+========================================
+import { randomUUID } from "node:crypto";
+import { pinoHttp } from "pino-http";
+
+import { logger } from "../utils/logger.js";
+
+export const requestLogger = pinoHttp({
+  logger,
+
+  genReqId: (_req, res) => {
+    const requestId = randomUUID();
+
+    res.setHeader("X-Request-ID", requestId);
+
+    return requestId;
+  },
+
+  serializers: {
+    req(req) {
+      return {
+        id: req.id,
+        method: req.method,
+      };
+    },
+
+    res(res) {
+      return {
+        statusCode: res.statusCode,
+      };
+    },
+  },
+
+  customLogLevel: (_req, res, error) => {
+    if (error || res.statusCode >= 500) {
+      return "error";
+    }
+
+    if (res.statusCode >= 400) {
+      return "warn";
+    }
+
+    return "info";
+  },
+
+  customSuccessMessage: () =>
+    "Request completed",
+
+  customErrorMessage: () =>
+    "Request failed",
+});
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\middleware\role.middleware.ts
+========================================
+import type {
+  Request,
+  Response,
+  NextFunction
+} from "express";
+
+import type {
+  UserRole
+} from "../modules/users/user.types.js";
+
+import { ApiError } from "../utils/ApiError.js";
+
+export const authorize = (...roles: UserRole[]) => {
+  return (
+    req: Request,
+    _res: Response,
+    next: NextFunction
+  ): void => {
+    if (!req.user) {
+      return next(
+        new ApiError(401, "Authentication required")
+      );
+    }
+
+    if (!roles.includes(req.user.role)) {
+      return next(
+        new ApiError(403, "Insufficient permissions")
+      );
+    }
+
+    next();
+  };
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\middleware\validate.middleware.ts
+========================================
+import type {
+  RequestHandler
+} from "express";
+
+import type {
+  ZodType
+} from "zod";
+
+import { ApiError } from "../utils/ApiError.js";
+
+export const validateBody = (
+  schema: ZodType
+): RequestHandler => {
+  return (req, _res, next) => {
+    const result = schema.safeParse(req.body);
+
+    if (!result.success) {
+      return next(
+        new ApiError(400, "Invalid request body")
+      );
+    }
+
+    req.body = result.data;
+    next();
+  };
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account-slot.service.ts
+========================================
+
+import { Types, type ClientSession } from "mongoose";
+
+import { User } from "../users/user.model.js";
+import { ApiError } from "../../utils/ApiError.js";
+
+import { MAX_ACCOUNTS_PER_USER } from "./account.constants.js";
+
+export async function reserveAccountSlot(
+  userId: string,
+  session: ClientSession
+): Promise<void> {
+  const result = await User.findOneAndUpdate(
+    {
+      _id: new Types.ObjectId(userId),
+      activeAccountCount: {
+        $gte: 0,
+        $lt: MAX_ACCOUNTS_PER_USER,
+      },
+    },
+    {
+      $inc: {
+        activeAccountCount: 1,
+      },
+    },
+    {
+      session,
+      new: true,
+      runValidators: true,
+    }
+  );
+
+  if (!result) {
+    throw new ApiError(
+      409,
+      `Maximum ${MAX_ACCOUNTS_PER_USER} accounts allowed`
+    );
+  }
+}
+
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.cache.ts
+========================================
+
+import { Account } from "./account.model.js";
+
+import {
+  getOrSetCache,
+  deleteCache,
+} from "../../utils/cache.js";
+
+import {
+  CacheKeys,
+  CacheTTL,
+} from "../../utils/cacheKeys.js";
+
+interface AccountMetadata {
+  accountNumber: string;
+  accountType: string;
+  currency: string;
+}
+
+export async function getAccountMetadata(
+  userId: string,
+  accountId: string
+): Promise<AccountMetadata | null> {
+  // Always verify ownership using MongoDB.
+
+  const ownedAccount = await Account.exists({
+    _id: accountId,
+    userId,
+  });
+
+  if (!ownedAccount) {
+    return null;
+  }
+
+  const key = CacheKeys.accountMetadata(
+    userId,
+    accountId
+  );
+
+  return getOrSetCache<AccountMetadata | null>(
+    key,
+    async () => {
+      const account = await Account.findOne({
+        _id: accountId,
+        userId,
+      })
+        .select("accountNumber accountType currency")
+        .lean();
+
+      if (!account) {
+        return null;
+      }
+
+      return {
+        accountNumber: account.accountNumber,
+        accountType: account.accountType,
+        currency: account.currency,
+      };
+    },
+    CacheTTL.ACCOUNT_METADATA
+  );
+}
+
+export async function invalidateAccountCache(
+  userId: string,
+  accountId: string
+): Promise<boolean> {
+  return deleteCache(
+    CacheKeys.accountMetadata(userId, accountId),
+    CacheKeys.dashboard(userId)
+  );
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.constants.ts
+========================================
+export const MAX_ACCOUNTS_PER_USER = 5;
+
+export const MAX_ACCOUNT_NUMBER_RETRIES = 5;
+
+export const DEFAULT_ACCOUNT_CURRENCY = "INR";
+
+export const DEFAULT_ACCOUNT_STATUS = "ACTIVE";
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.controller.ts
+========================================
+import { asyncHandler } from "../../utils/asyncHandler.js";
+import { ApiError } from "../../utils/ApiError.js";
+import { ApiResponse } from "../../utils/ApiResponse.js";
+import{ getAccountMetadata } from "./account.cache.js";
+import type  { Request , Response } from "express";
+
+import {
+  createAccount,
+  getUserAccounts,
+  getAccountById,
+  freezeAccount,
+  unfreezeAccount,
+  closeAccount,
+} from "./account.service.js";
+
+import {
+  createAccountSchema,
+  accountIdSchema,
+} from "./account.validation.js";
+
+
+// Create a new banking account
+export const createBankAccount = asyncHandler(
+  async (req, res) => {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      throw new ApiError(
+        401,
+        "Authentication required"
+      );
+    }
+
+    const result = createAccountSchema.safeParse(
+      req.body
+    );
+
+    if (!result.success) {
+      throw new ApiError(
+        400,
+        "Validation failed",
+        result.error.issues
+      );
+    }
+
+    const account = await createAccount(
+      userId,
+      result.data
+    );
+
+    return res.status(201).json(
+      new ApiResponse(
+        201,
+        account,
+        "Account created successfully"
+      )
+    );
+  }
+);
+
+
+// Get all accounts of authenticated user
+export const getMyAccounts = asyncHandler(
+  async (req, res) => {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      throw new ApiError(
+        401,
+        "Authentication required"
+      );
+    }
+
+    const accounts = await getUserAccounts(
+      userId
+    );
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        accounts,
+        "Accounts fetched successfully"
+      )
+    );
+  }
+);
+
+
+// Get details of a specific account
+export const getBankAccount = asyncHandler(
+  async (req, res) => {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      throw new ApiError(
+        401,
+        "Authentication required"
+      );
+    }
+
+    const result = accountIdSchema.safeParse(
+      req.params.accountId
+    );
+
+    if (!result.success) {
+      throw new ApiError(
+        400,
+        "Invalid account ID",
+        result.error.issues
+      );
+    }
+
+    const account = await getAccountById(
+      userId,
+      result.data
+    );
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        account,
+        "Account fetched successfully"
+      )
+    );
+  }
+);  
+
+export const freezeBankAccount = asyncHandler(
+  async (req, res) => {
+    const accountId = accountIdSchema.parse(
+      req.params.accountId
+    );
+
+    const account = await freezeAccount(accountId);
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        account,
+        "Account frozen successfully"
+      )
+    );
+  }
+);
+
+export const unfreezeBankAccount = asyncHandler(
+  async (req, res) => {
+    const accountId = accountIdSchema.parse(
+      req.params.accountId
+    );
+
+    const account = await unfreezeAccount(accountId);
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        account,
+        "Account unfrozen successfully"
+      )
+    );
+  }
+);
+
+export const closeBankAccount = asyncHandler(
+  async (req, res) => {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const result = accountIdSchema.safeParse(
+      req.params.accountId
+    );
+
+    if (!result.success) {
+      throw new ApiError(400, "Invalid account ID");
+    }
+
+    const account = await closeAccount(
+      userId,
+      result.data
+    );
+
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        account,
+        "Account closed successfully"
+      )
+    );
+  }
+);
+
+
+export const getAccountMetadataController =
+  asyncHandler(async (req: Request, res: Response) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = accountIdSchema.safeParse(
+      req.params.accountId
+    );
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid account ID");
+    }
+
+    const metadata = await getAccountMetadata(
+      req.user.id,
+      parsed.data
+    );
+
+    if (!metadata) {
+      throw new ApiError(404, "Account not found");
+    }
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        metadata,
+        "Account metadata fetched successfully"
+      )
+    );
+  });
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.model.ts
+========================================
+import { Schema, model } from "mongoose";
+
+import {
+  ACCOUNT_TYPES,
+  ACCOUNT_STATUSES,
+  ACCOUNT_CURRENCIES,
+} from "./account.types.js";
+
+import type { IAccount } from "./account.types.js";
+
+import {
+  MAX_BALANCE,
+  isValidMoney,
+} from "../../utils/money.js";
+
+const accountSchema = new Schema<IAccount>(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      immutable: true,
+    },
+
+    accountNumber: {
+      type: String,
+      required: true,
+      unique: true,
+      immutable: true,
+      match: /^91\d{11}$/,
+    },
+
+    accountType: {
+      type: String,
+      enum: ACCOUNT_TYPES,
+      required: true,
+      immutable: true,
+    },
+
+    balance: {
+      type: Number,
+      required: true,
+      default: 0,
+      min: 0,
+      max: MAX_BALANCE,
+
+      validate: {
+        validator: isValidMoney,
+        message:
+          "Balance must be a valid integer amount in paise",
+      },
+    },
+
+    currency: {
+      type: String,
+      enum: ACCOUNT_CURRENCIES,
+      default: "INR",
+      required: true,
+      immutable: true,
+    },
+
+    status: {
+      type: String,
+      enum: ACCOUNT_STATUSES,
+      default: "ACTIVE",
+      required: true,
+    },
+
+    closedAt: {
+      type: Date,
+      default: null,
+    },
+  },
+
+  {
+    timestamps: true,
+    versionKey: false,
+  }
+);
+
+// Database indexes
+accountSchema.index({
+  userId: 1,
+  createdAt: -1,
+});
+
+accountSchema.index({
+  userId: 1,
+  status: 1,
+});
+
+export const Account = model<IAccount>(
+  "Account",
+  accountSchema
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.routes.ts
+========================================
+import { Router } from "express";
+
+import {
+  createBankAccount,
+  getMyAccounts,
+  getBankAccount,
+  freezeBankAccount,
+  unfreezeBankAccount,
+  closeBankAccount,
+  getAccountMetadataController,
+} from "./account.controller.js";
+
+import {
+  authenticate,
+  authorize,
+} from "../../middleware/auth.middleware.js";
+import { validateBody } from "../../middleware/validate.middleware.js";
+import { createAccountSchema } from "./account.validation.js";
+
+const router = Router();
+router.use(authenticate);
+
+router.post(
+  "/",
+  validateBody(createAccountSchema),
+  createBankAccount
+);
+
+
+
+// Create account
+router.post("/", createBankAccount);
+
+// Get all accounts
+router.get("/", getMyAccounts);
+
+// Get specific account
+router.get("/:accountId", getBankAccount);
+
+// Account owner can close their own account
+router.patch(
+  "/:accountId/close",
+  closeBankAccount
+);
+
+// ADMIN-only account lifecycle operations
+router.patch(
+  "/:accountId/freeze",
+  authorize("ADMIN"),
+  freezeBankAccount
+);
+
+router.patch(
+  "/:accountId/unfreeze",
+  authorize("ADMIN"),
+  unfreezeBankAccount
+);
+
+router.get(
+  "/:accountId/metadata",
+  getAccountMetadataController
+);
+
+export default router;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.service.ts
+========================================
+import {
+  Types,
+  type HydratedDocument,
+} from "mongoose";
+import mongoose from "mongoose";
+import { reserveAccountSlot } from "./account-slot.service.js";
+import { Account } from "./account.model.js";
+import { User } from "../users/user.model.js";
+
+import type {
+  IAccount,
+  CreateAccountInput,
+  AccountResponse,
+} from "./account.types.js";
+
+import {
+  MAX_ACCOUNT_NUMBER_RETRIES,
+  DEFAULT_ACCOUNT_CURRENCY,
+  DEFAULT_ACCOUNT_STATUS,
+} from "./account.constants.js";
+
+import { ApiError } from "../../utils/ApiError.js";
+
+import {
+  generateAccountNumber,
+} from "../../utils/accountNumber.js";
+
+
+// Convert database document into API response
+function toAccountResponse(
+  account: HydratedDocument<IAccount>
+): AccountResponse {
+  return {
+    id: account._id.toString(),
+    accountNumber: account.accountNumber,
+    accountType: account.accountType,
+    balance: account.balance,
+    currency: account.currency,
+    status: account.status,
+    closedAt: account.closedAt,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt,
+  };
+}
+
+
+// Check whether account number already exists
+function isAccountNumberCollision(
+  error: unknown
+): boolean {
+  if (
+    typeof error !== "object" ||
+    error === null
+  ) {
+    return false;
+  }
+
+  const mongoError = error as {
+    code?: number;
+    keyPattern?: Record<string, number>;
+  };
+
+  return (
+    mongoError.code === 11000 &&
+    mongoError.keyPattern?.accountNumber === 1
+  );
+}
+
+
+// Create a new account
+
+export async function createAccount(
+  userId: string,
+  input: CreateAccountInput
+): Promise<AccountResponse> {
+  const ownerId = new Types.ObjectId(userId);
+
+  // Ensure the unique account number index exists.
+  await Account.init();
+
+  for (
+    let attempt = 0;
+    attempt < MAX_ACCOUNT_NUMBER_RETRIES;
+    attempt++
+  ) {
+    try {
+      return await mongoose.connection.transaction(
+        async (session) => {
+          // Reserve one of the user's five account slots.
+          await reserveAccountSlot(userId, session);
+
+          const accountNumber = generateAccountNumber();
+
+          const accounts = await Account.create(
+            [
+              {
+                userId: ownerId,
+                accountNumber,
+                accountType: input.accountType,
+                balance: 0,
+                currency: DEFAULT_ACCOUNT_CURRENCY,
+                status: DEFAULT_ACCOUNT_STATUS,
+                closedAt: null,
+              },
+            ],
+            { session }
+          );
+
+          return toAccountResponse(accounts[0]);
+        }
+      );
+    } catch (error) {
+      if (isAccountNumberCollision(error)) {
+        if (attempt < MAX_ACCOUNT_NUMBER_RETRIES - 1) {
+          continue;
+        }
+
+        throw new ApiError(
+          503,
+          "Unable to generate a unique account number"
+        );
+      }
+
+      throw error;
+    }
+  }
+
+  throw new ApiError(
+    503,
+    "Account creation temporarily unavailable"
+  );
+}
+
+
+
+// Get all accounts owned by current user
+export async function getUserAccounts(
+  userId: string
+): Promise<AccountResponse[]> {
+  const accounts = await Account.find({
+    userId: new Types.ObjectId(userId),
+  }).sort({
+    createdAt: -1,
+  });
+
+  return accounts.map(toAccountResponse);
+}
+
+
+// Get a specific account owned by current user
+export async function getAccountById(
+  userId: string,
+  accountId: string
+): Promise<AccountResponse> {
+  if (!/^[a-fA-F0-9]{24}$/.test(accountId)) {
+    throw new ApiError(
+      400,
+      "Invalid account ID"
+    );
+  }
+
+  const account = await Account.findOne({
+    _id: new Types.ObjectId(accountId),
+    userId: new Types.ObjectId(userId),
+  });
+
+  if (!account) {
+    throw new ApiError(
+      404,
+      "Account not found"
+    );
+  }
+
+  return toAccountResponse(account);
+}
+
+export async function freezeAccount(
+  accountId: string
+): Promise<AccountResponse> {
+  const account = await Account.findOneAndUpdate(
+    {
+      _id: new Types.ObjectId(accountId),
+      status: "ACTIVE",
+    },
+    {
+      $set: {
+        status: "FROZEN",
+      },
+    },
+    {
+      new: true,
+      runValidators: true,
+    }
+  );
+
+  if (!account) {
+    throw new ApiError(
+      409,
+      "Account not found or cannot be frozen"
+    );
+  }
+
+  return toAccountResponse(account);
+}
+
+export async function unfreezeAccount(
+  accountId: string
+): Promise<AccountResponse> {
+  const account = await Account.findOneAndUpdate(
+    {
+      _id: new Types.ObjectId(accountId),
+      status: "FROZEN",
+    },
+    {
+      $set: {
+        status: "ACTIVE",
+      },
+    },
+    {
+      new: true,
+      runValidators: true,
+    }
+  );
+
+  if (!account) {
+    throw new ApiError(
+      409,
+      "Account not found or cannot be unfrozen"
+    );
+  }
+
+  return toAccountResponse(account);
+}
+
+
+export async function closeAccount(
+  userId: string,
+  accountId: string
+): Promise<AccountResponse> {
+  const ownerId = new Types.ObjectId(userId);
+  const targetId = new Types.ObjectId(accountId);
+
+  return mongoose.connection.transaction(async (session) => {
+    const account = await Account.findOneAndUpdate(
+      {
+        _id: targetId,
+        userId: ownerId,
+        status: "ACTIVE",
+        balance: 0,
+      },
+      {
+        $set: {
+          status: "CLOSED",
+          closedAt: new Date(),
+        },
+      },
+      {
+        new: true,
+        runValidators: true,
+        session,
+      }
+    );
+
+    if (!account) {
+      const ownedAccount = await Account.exists({
+        _id: targetId,
+        userId: ownerId,
+      }).session(session);
+
+      if (!ownedAccount) {
+        throw new ApiError(404, "Account not found");
+      }
+
+      throw new ApiError(
+        409,
+        "Account must be active with zero balance"
+      );
+    }
+
+    const result = await User.updateOne(
+      {
+        _id: ownerId,
+        activeAccountCount: { $gt: 0 },
+      },
+      {
+        $inc: {
+          activeAccountCount: -1,
+        },
+      },
+      { session }
+    );
+
+    if (result.modifiedCount !== 1) {
+      throw new ApiError(
+        409,
+        "Account counter is inconsistent"
+      );
+    }
+
+    return toAccountResponse(account);
+  });
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.types.ts
+========================================
+import type { Types } from "mongoose";
+
+export const ACCOUNT_TYPES = [
+  "SAVINGS",
+  "CURRENT",
+] as const;
+
+export const ACCOUNT_STATUSES = [
+  "ACTIVE",
+  "FROZEN",
+  "CLOSED",
+] as const;
+
+export const ACCOUNT_CURRENCIES = [
+  "INR",
+] as const;
+
+export type AccountType =
+  (typeof ACCOUNT_TYPES)[number];
+
+export type AccountStatus =
+  (typeof ACCOUNT_STATUSES)[number];
+
+export type AccountCurrency =
+  (typeof ACCOUNT_CURRENCIES)[number];
+
+export interface IAccount {
+  userId: Types.ObjectId;
+  accountNumber: string;
+  accountType: AccountType;
+  balance: number;
+  currency: AccountCurrency;
+  status: AccountStatus;
+  closedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface CreateAccountInput {
+  accountType: AccountType;
+}
+
+export interface AccountResponse {
+  id: string;
+  accountNumber: string;
+  accountType: AccountType;
+  balance: number;
+  currency: AccountCurrency;
+  status: AccountStatus;
+  closedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\account\account.validation.ts
+========================================
+import { z } from "zod";
+
+import {
+  ACCOUNT_TYPES,
+} from "./account.types.js";
+
+export const createAccountSchema = z
+  .object({
+    accountType: z.enum(ACCOUNT_TYPES),
+  })
+  .strict();
+
+export const accountIdSchema = z
+  .string()
+  .regex(
+    /^[a-fA-F0-9]{24}$/,
+    "Invalid account ID"
+  );
+
+export const accountNumberSchema = z
+  .string()
+  .regex(
+    /^91\d{11}$/,
+    "Invalid account number"
+  );
+
+export type CreateAccountPayload = z.infer<
+  typeof createAccountSchema
+>;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\analytics\analytics.cache.ts
+========================================
+import { getOrSetCache } from "../../utils/cache.js";
+
+import {
+  getMonthlyCashFlow,
+  getTransactionBreakdown,
+} from "./analytics.service.js";
+
+import type {
+  MonthlyCashFlow,
+  TransactionBreakdown,
+} from "./analytics.types.js";
+
+const ANALYTICS_TTL = 30;
+
+function getPeriodKey() {
+  return new Date().toISOString().slice(0, 7);
+}
+
+export async function getCachedCashFlow(
+  userId: string,
+  months: number
+) {
+  const key =
+    `finledger:v1:analytics:${userId}:` +
+    `${getPeriodKey()}:cash-flow:${months}`;
+
+  return getOrSetCache<MonthlyCashFlow[]>(
+    key,
+    () => getMonthlyCashFlow(userId, months),
+    ANALYTICS_TTL
+  );
+}
+
+export async function getCachedBreakdown(
+  userId: string,
+  months: number
+) {
+  const key =
+    `finledger:v1:analytics:${userId}:` +
+    `${getPeriodKey()}:breakdown:${months}`;
+
+  return getOrSetCache<TransactionBreakdown[]>(
+    key,
+    () => getTransactionBreakdown(userId, months),
+    ANALYTICS_TTL
+  );
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\analytics\analytics.controller.ts
+========================================
+
+import { asyncHandler } from "../../utils/asyncHandler.js";
+import { ApiError } from "../../utils/ApiError.js";
+import { ApiResponse } from "../../utils/ApiResponse.js";
+
+import { analyticsQuerySchema } from "./analytics.validation.js";
+
+import {
+  getDashboardSummary,
+  getAccountDistribution,
+} from "./analytics.service.js";
+
+import {
+  getCachedCashFlow,
+  getCachedBreakdown,
+} from "./analytics.cache.js";
+
+export const getDashboardController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const data = await getDashboardSummary(req.user.id);
+
+    res.setHeader("Cache-Control", "private, no-store");
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        data,
+        "Dashboard summary fetched"
+      )
+    );
+  }
+);
+
+export const getCashFlowController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = analyticsQuerySchema.safeParse(
+      req.query
+    );
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid analytics query");
+    }
+
+    const data = await getCachedCashFlow(
+      req.user.id,
+      parsed.data.months
+    );
+
+    res.setHeader("Cache-Control", "private, no-store");
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        data,
+        "Cash flow analytics fetched"
+      )
+    );
+  }
+);
+
+export const getBreakdownController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = analyticsQuerySchema.safeParse(
+      req.query
+    );
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid analytics query");
+    }
+
+    const data = await getCachedBreakdown(
+      req.user.id,
+      parsed.data.months
+    );
+
+    res.setHeader("Cache-Control", "private, no-store");
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        data,
+        "Transaction breakdown fetched"
+      )
+    );
+  }
+);
+
+export const getDistributionController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const data = await getAccountDistribution(
+      req.user.id
+    );
+
+    res.setHeader("Cache-Control", "private, no-store");
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        data,
+        "Account distribution fetched"
+      )
+    );
+  }
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\analytics\analytics.routes.ts
+========================================
+import { Router } from "express";
+
+import { authenticate } from "../../middleware/auth.middleware.js";
+
+import {
+  getDashboardController,
+  getCashFlowController,
+  getBreakdownController,
+  getDistributionController,
+} from "./analytics.controller.js";
+
+const router = Router();
+
+router.use(authenticate);
+
+router.get("/dashboard", getDashboardController);
+
+router.get("/cash-flow", getCashFlowController);
+
+router.get("/breakdown", getBreakdownController);
+
+router.get("/account-distribution", getDistributionController);
+
+export default router;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\analytics\analytics.service.ts
+========================================
+
+import { Types } from "mongoose";
+
+import { Account } from "../account/account.model.js";
+import { Transaction } from "../transactions/transaction.model.js";
+
+import type {
+  DashboardSummary,
+  MonthlyCashFlow,
+  TransactionBreakdown,
+  AccountDistribution,
+} from "./analytics.types.js";
+
+async function getOwnedAccountIds(userId: string) {
+  const accounts = await Account.find({
+    userId: new Types.ObjectId(userId),
+  }).select("_id").lean();
+
+  return accounts.map(account => account._id);
+}
+
+function getMonthStart(offset = 0): Date {
+  const now = new Date();
+
+  return new Date(
+    Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth() + offset,
+      1
+    )
+  );
+}
+
+function getOwnershipMatch(accountIds: Types.ObjectId[]) {
+  return {
+    status: "COMPLETED" as const,
+    $or: [
+      { sourceAccountId: { $in: accountIds } },
+      { destinationAccountId: { $in: accountIds } },
+    ],
+  };
+}
+
+function getCashFlowExpressions(
+  accountIds: Types.ObjectId[]
+) {
+  const sourceOwned = {
+    $in: ["$sourceAccountId", accountIds],
+  };
+
+  const destinationOwned = {
+    $in: ["$destinationAccountId", accountIds],
+  };
+
+  return {
+    inflow: {
+      $sum: {
+        $cond: [
+          {
+            $and: [
+              destinationOwned,
+              { $not: [sourceOwned] },
+            ],
+          },
+          "$amount",
+          0,
+        ],
+      },
+    },
+
+    outflow: {
+      $sum: {
+        $cond: [
+          {
+            $and: [
+              sourceOwned,
+              { $not: [destinationOwned] },
+            ],
+          },
+          "$amount",
+          0,
+        ],
+      },
+    },
+  };
+}
+
+// 1. Dashboard summary
+
+export async function getDashboardSummary(
+  userId: string
+): Promise<DashboardSummary> {
+  const ownerId = new Types.ObjectId(userId);
+
+  const accountIds = await getOwnedAccountIds(userId);
+
+  const [accountStats, transactionStats, totalTransactions] =
+    await Promise.all([
+      Account.aggregate([
+        {
+          $match: { userId: ownerId },
+        },
+        {
+          $group: {
+            _id: null,
+
+            totalBalance: { $sum: "$balance" },
+
+            totalAccounts: { $sum: 1 },
+
+            activeAccounts: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$status", "ACTIVE"] },
+                  1,
+                  0,
+                ],
+              },
+            },
+
+            frozenAccounts: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$status", "FROZEN"] },
+                  1,
+                  0,
+                ],
+              },
+            },
+
+            closedAccounts: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$status", "CLOSED"] },
+                  1,
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+
+      Transaction.aggregate([
+        {
+          $match: {
+            ...getOwnershipMatch(accountIds),
+            createdAt: {
+              $gte: getMonthStart(),
+              $lt: getMonthStart(1),
+            },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            ...getCashFlowExpressions(accountIds),
+          },
+        },
+      ]),
+
+      Transaction.countDocuments(
+        getOwnershipMatch(accountIds)
+      ),
+    ]);
+
+  const accounts = accountStats[0];
+  const transactions = transactionStats[0];
+
+  const inflow: number = transactions?.inflow ?? 0;
+  const outflow: number = transactions?.outflow ?? 0;
+
+  return {
+    totalBalance: accounts?.totalBalance ?? 0,
+    totalAccounts: accounts?.totalAccounts ?? 0,
+    activeAccounts: accounts?.activeAccounts ?? 0,
+    frozenAccounts: accounts?.frozenAccounts ?? 0,
+    closedAccounts: accounts?.closedAccounts ?? 0,
+
+    totalTransactions,
+
+    inflow,
+    outflow,
+    netCashFlow: inflow - outflow,
+
+    currency: "INR",
+  };
+}
+
+// 2. Monthly cash flow
+
+export async function getMonthlyCashFlow(
+  userId: string,
+  months: number
+): Promise<MonthlyCashFlow[]> {
+  const accountIds = await getOwnedAccountIds(userId);
+
+  const results = await Transaction.aggregate([
+    {
+      $match: {
+        ...getOwnershipMatch(accountIds),
+
+        createdAt: {
+          $gte: getMonthStart(-(months - 1)),
+          $lt: getMonthStart(1),
+        },
+      },
+    },
+    {
+      $group: {
+        _id: {
+          $dateToString: {
+            format: "%Y-%m",
+            date: "$createdAt",
+            timezone: "UTC",
+          },
+        },
+
+        ...getCashFlowExpressions(accountIds),
+      },
+    },
+    {
+      $sort: { _id: 1 },
+    },
+  ]);
+
+  const resultMap = new Map(
+    results.map(item => [item._id, item])
+  );
+
+  const cashFlow: MonthlyCashFlow[] = [];
+
+  for (let i = months - 1; i >= 0; i--) {
+    const month = getMonthStart(-i)
+      .toISOString()
+      .slice(0, 7);
+
+    const result = resultMap.get(month);
+
+    const inflow: number = result?.inflow ?? 0;
+    const outflow: number = result?.outflow ?? 0;
+
+    cashFlow.push({
+      month,
+      inflow,
+      outflow,
+      netCashFlow: inflow - outflow,
+    });
+  }
+
+  return cashFlow;
+}
+
+// 3. Transaction breakdown
+
+export async function getTransactionBreakdown(
+  userId: string,
+  months: number
+): Promise<TransactionBreakdown[]> {
+  const accountIds = await getOwnedAccountIds(userId);
+
+  const results = await Transaction.aggregate([
+    {
+      $match: {
+        ...getOwnershipMatch(accountIds),
+
+        createdAt: {
+          $gte: getMonthStart(-(months - 1)),
+          $lt: getMonthStart(1),
+        },
+      },
+    },
+    {
+      $group: {
+        _id: "$type",
+        count: { $sum: 1 },
+        totalAmount: { $sum: "$amount" },
+      },
+    },
+  ]);
+
+  const types = [
+    "DEPOSIT",
+    "WITHDRAWAL",
+    "TRANSFER",
+  ] as const;
+
+  return types.map(type => {
+    const result = results.find(
+      item => item._id === type
+    );
+
+    return {
+      type,
+      count: result?.count ?? 0,
+      totalAmount: result?.totalAmount ?? 0,
+    };
+  });
+}
+
+// 4. Account distribution
+
+export async function getAccountDistribution(
+  userId: string
+): Promise<AccountDistribution[]> {
+  const results = await Account.aggregate([
+    {
+      $match: {
+        userId: new Types.ObjectId(userId),
+        status: { $ne: "CLOSED" },
+      },
+    },
+    {
+      $group: {
+        _id: "$accountType",
+        count: { $sum: 1 },
+        totalBalance: { $sum: "$balance" },
+      },
+    },
+  ]);
+
+  const types = ["SAVINGS", "CURRENT"] as const;
+
+  return types.map(accountType => {
+    const result = results.find(
+      item => item._id === accountType
+    );
+
+    return {
+      accountType,
+      count: result?.count ?? 0,
+      totalBalance: result?.totalBalance ?? 0,
+    };
+  });
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\analytics\analytics.types.ts
+========================================
+export interface AnalyticsInput {
+  months: number;
+}
+
+export interface CashFlow {
+  inflow: number;
+  outflow: number;
+  netCashFlow: number;
+}
+
+export interface DashboardSummary extends CashFlow {
+  totalBalance: number;
+  totalAccounts: number;
+  activeAccounts: number;
+  frozenAccounts: number;
+  closedAccounts: number;
+  totalTransactions: number;
+  currency: "INR";
+}
+
+export interface MonthlyCashFlow extends CashFlow {
+  month: string;
+}
+
+export interface TransactionBreakdown {
+  type: "DEPOSIT" | "WITHDRAWAL" | "TRANSFER";
+  count: number;
+  totalAmount: number;
+}
+
+export interface AccountDistribution {
+  accountType: "SAVINGS" | "CURRENT";
+  count: number;
+  totalBalance: number;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\analytics\analytics.validation.ts
+========================================
+import { z } from "zod";
+
+export const analyticsQuerySchema = z.object({
+  months: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(12)
+    .default(6),
+}).strict();
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\audit\audit.model.ts
+========================================
+import mongoose, {
+  Schema
+} from "mongoose";
+
+import type {
+  Types
+} from "mongoose";
+
+interface IAuditLog {
+  actorId: Types.ObjectId;
+  action: string;
+  resourceType: string;
+  resourceId: Types.ObjectId;
+  createdAt: Date;
+}
+
+const auditSchema = new Schema<IAuditLog>(
+  {
+    actorId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      immutable: true
+    },
+
+    action: {
+      type: String,
+      required: true,
+      immutable: true,
+      enum: [
+        "ACCOUNT_FROZEN",
+        "ACCOUNT_UNFROZEN",
+        "ACCOUNT_CLOSED"
+      ]
+    },
+
+    resourceType: {
+      type: String,
+      required: true,
+      immutable: true,
+      default: "ACCOUNT"
+    },
+
+    resourceId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+      immutable: true
+    }
+  },
+  {
+    timestamps: {
+      createdAt: true,
+      updatedAt: false
+    },
+    versionKey: false
+  }
+);
+
+auditSchema.index({
+  resourceId: 1,
+  createdAt: -1
+});
+
+auditSchema.index({
+  actorId: 1,
+  createdAt: -1
+});
+
+export const AuditLog = mongoose.model<IAuditLog>(
+  "AuditLog",
+  auditSchema
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\auth\auth.controller.ts
+========================================
+import { asyncHandler } from "../../utils/asyncHandler.js";
+import { ApiResponse } from "../../utils/ApiResponse.js";
+import { ApiError } from "../../utils/ApiError.js";
+import { User } from "../users/user.model.js";
+import {
+  registerUser,
+  loginUser,
+  refreshSession,
+  logoutUser
+} from "./auth.service.js";
+
+import {
+  REFRESH_TOKEN_COOKIE,
+  REFRESH_TOKEN_TTL,
+  refreshCookieOptions
+} from "../../utils/cookie.js";
+
+import {
+  registerSchema,
+  loginSchema
+} from "./auth.validation.js";
+
+
+
+export const register = asyncHandler(
+  async (req, res) => {
+    const result = registerSchema.safeParse(req.body);
+
+    if (!result.success) {
+      throw new ApiError(
+        400,
+        "Validation failed",
+        result.error.issues
+      );
+    }
+
+    const user = await registerUser(result.data);
+
+    res.status(201).json(
+      new ApiResponse(
+        201,
+        user,
+        "Registration successful"
+      )
+    );
+  }
+);
+
+export const login = asyncHandler(
+  async (req, res) => {
+    const result = loginSchema.safeParse(req.body);
+
+    if (!result.success) {
+      throw new ApiError(
+        400,
+        "Validation failed",
+        result.error.issues
+      );
+    }
+
+    const data = await loginUser(result.data);
+
+    res.cookie(
+      REFRESH_TOKEN_COOKIE,
+      data.refreshToken,
+      {
+        ...refreshCookieOptions,
+        maxAge: REFRESH_TOKEN_TTL
+      }
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          accessToken: data.accessToken,
+          user: data.user
+        },
+        "Login successful"
+      )
+    );
+  }
+);
+
+export const refresh = asyncHandler(
+  async (req, res) => {
+    const refreshToken =
+      req.cookies?.[REFRESH_TOKEN_COOKIE];
+
+    if (typeof refreshToken !== "string") {
+      throw new ApiError(
+        401,
+        "Refresh token required"
+      );
+    }
+
+    const data = await refreshSession(refreshToken);
+
+    res.cookie(
+      REFRESH_TOKEN_COOKIE,
+      data.refreshToken,
+      {
+        ...refreshCookieOptions,
+        maxAge: REFRESH_TOKEN_TTL
+      }
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          accessToken: data.accessToken
+        },
+        "Session refreshed successfully"
+      )
+    );
+  }
+);
+
+export const getCurrentUser = asyncHandler(
+  async (req, res) => {
+    const user = await User.findById(req.user?.id);
+
+    if (!user) {
+      throw new ApiError(404, "User not found");
+    }
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        user,
+        "User fetched successfully"
+      )
+    );
+  }
+);
+
+export const logout = asyncHandler(
+  async (req, res) => {
+    const refreshToken =
+      req.cookies?.[REFRESH_TOKEN_COOKIE];
+
+    if (typeof refreshToken === "string") {
+      await logoutUser(refreshToken);
+    }
+
+    res.clearCookie(
+      REFRESH_TOKEN_COOKIE,
+      refreshCookieOptions
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        null,
+        "Logout successful"
+      )
+    );
+  }
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\auth\auth.routes.ts
+========================================
+import { Router } from "express";
+
+import {
+  register,
+  login,
+  refresh,
+  logout,
+  getCurrentUser
+} from "./auth.controller.js";
+
+import {
+  authenticate
+} from "../../middleware/auth.middleware.js";
+
+import {
+  authorize
+} from "../../middleware/role.middleware.js";
+
+import {
+  authLimiter,
+  refreshLimiter
+} from "../../middleware/rateLimit.middleware.js";
+
+import {
+  UserRole
+} from "../users/user.types.js";
+
+import {
+  authRateLimiter,
+} from "../../middleware/distributedRateLimit.js";
+
+const router = Router();
+
+router.post("/register", authLimiter, register);
+
+router.post("/login", authLimiter, login);
+
+router.post("/refresh", refreshLimiter, refresh);
+
+router.post("/logout", logout);
+
+router.get("/me", authenticate, getCurrentUser);
+
+router.get(
+  "/admin",
+  authenticate,
+  authorize(UserRole.ADMIN),
+  (_req, res) => {
+    res.status(200).json({
+      success: true,
+      message: "Welcome to the admin panel"
+    });
+  }
+);
+
+export default router;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\auth\auth.service.ts
+========================================
+import bcrypt from "bcrypt";
+
+import { User } from "../users/user.model.js";
+import { UserStatus } from "../users/user.types.js";
+
+import { ApiError } from "../../utils/ApiError.js";
+
+import type {
+  RegisterInput,
+  LoginInput
+} from "./auth.validation.js";
+
+import { Session } from "./session.model.js";
+
+import {
+  generateAccessToken,
+  generateRefreshToken,
+  verifyRefreshToken,
+  hashToken
+} from "../../utils/jwt.js";
+
+import { REFRESH_TOKEN_TTL } from "../../utils/cookie.js";
+
+export const registerUser = async (
+  input: RegisterInput
+) => {
+  const existingUser = await User.findOne({
+    email: input.email
+  });
+
+  if (existingUser) {
+    throw new ApiError(409, "Email already registered");
+  }
+
+  const hashedPassword = await bcrypt.hash(
+    input.password,
+    12
+  );
+
+  const user = await User.create({
+    fullName: input.fullName,
+    email: input.email,
+    password: hashedPassword
+  });
+
+  return {
+    id: user._id.toString(),
+    fullName: user.fullName,
+    email: user.email,
+    role: user.role
+  };
+};
+
+export const loginUser = async (
+  input: LoginInput
+) => {
+  const user = await User.findOne({
+    email: input.email
+  }).select("+password");
+
+  if (!user) {
+    throw new ApiError(401, "Invalid credentials");
+  }
+
+  const isPasswordValid = await bcrypt.compare(
+    input.password,
+    user.password
+  );
+
+  if (!isPasswordValid) {
+    throw new ApiError(401, "Invalid credentials");
+  }
+
+  if (user.status !== UserStatus.ACTIVE) {
+    throw new ApiError(403, "Account is suspended");
+  }
+
+  const userId = user._id.toString();
+
+  const accessToken = generateAccessToken(userId);
+  const refreshToken = generateRefreshToken(userId);
+
+  await Session.create({
+    userId: user._id,
+    refreshTokenHash: hashToken(refreshToken),
+    expiresAt: new Date(
+      Date.now() + REFRESH_TOKEN_TTL
+    )
+  });
+
+  return {
+    accessToken,
+    refreshToken,
+    user: {
+      id: userId,
+      fullName: user.fullName,
+      email: user.email,
+      role: user.role
+    }
+  };
+};
+
+export const refreshSession = async (
+  refreshToken: string
+) => {
+  const decoded = (() => {
+    try {
+      return verifyRefreshToken(refreshToken);
+    } catch {
+      throw new ApiError(
+        401,
+        "Invalid or expired refresh token"
+      );
+    }
+  })();
+
+  if (
+    typeof decoded === "string" ||
+    typeof decoded.sub !== "string"
+  ) {
+    throw new ApiError(401, "Invalid refresh token");
+  }
+
+  const user = await User.findById(decoded.sub);
+
+  if (!user || user.status !== UserStatus.ACTIVE) {
+    throw new ApiError(401, "Invalid user session");
+  }
+
+  const newRefreshToken = generateRefreshToken(
+    user._id.toString()
+  );
+
+  const session = await Session.findOneAndUpdate(
+    {
+      userId: user._id,
+      refreshTokenHash: hashToken(refreshToken),
+      expiresAt: { $gt: new Date() }
+    },
+    {
+      $set: {
+        refreshTokenHash: hashToken(newRefreshToken),
+        expiresAt: new Date(
+          Date.now() + REFRESH_TOKEN_TTL
+        )
+      }
+    },
+    {
+      new: true
+    }
+  );
+
+  if (!session) {
+    throw new ApiError(
+      401,
+      "Invalid or revoked session"
+    );
+  }
+
+  return {
+    accessToken: generateAccessToken(
+      user._id.toString()
+    ),
+    refreshToken: newRefreshToken
+  };
+};
+
+export const logoutUser = async (
+  refreshToken: string
+): Promise<void> => {
+  await Session.deleteOne({
+    refreshTokenHash: hashToken(refreshToken)
+  });
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\auth\auth.validation.ts
+========================================
+import { z } from "zod";
+
+export const registerSchema = z.object({
+  fullName: z.string().trim().min(2).max(100),
+
+  email: z.string().trim().email().toLowerCase(),
+
+  password: z.string()
+    .min(8)
+    .max(72)
+    .refine(
+      value => Buffer.byteLength(value, "utf8") <= 72,
+      "Password exceeds bcrypt's byte limit"
+    )
+});
+
+export const loginSchema = z.object({
+  email: z.string().trim().email().toLowerCase(),
+
+  password: z.string()
+    .min(1)
+    .max(72)
+    .refine(
+      value => Buffer.byteLength(value, "utf8") <= 72
+    )
+});
+
+export type RegisterInput = z.infer<
+  typeof registerSchema
+>;
+
+export type LoginInput = z.infer<
+  typeof loginSchema
+>;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\auth\session.model.ts
+========================================
+import mongoose, { Schema } from "mongoose";
+import type { Types } from "mongoose";
+
+interface ISession {
+  userId: Types.ObjectId;
+  refreshTokenHash: string;
+  expiresAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const sessionSchema = new Schema<ISession>(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true
+    },
+
+    refreshTokenHash: {
+      type: String,
+      required: true,
+      unique: true
+    },
+
+    expiresAt: {
+      type: Date,
+      required: true
+    }
+  },
+  {
+    timestamps: true,
+    versionKey: false
+  }
+);
+
+sessionSchema.index(
+  { expiresAt: 1 },
+  { expireAfterSeconds: 0 }
+);
+
+export const Session = mongoose.model<ISession>(
+  "Session",
+  sessionSchema
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\ledger\ledger.model.ts
+========================================
+
+import mongoose, { Schema } from "mongoose";
+
+import {
+  LEDGER_DIRECTIONS,
+  LEDGER_ACCOUNT_KINDS,
+} from "./ledger.types.js";
+
+import type {
+  ILedgerEntry,
+} from "./ledger.types.js";
+
+import { MAX_BALANCE } from "../../utils/money.js";
+
+const ledgerSchema = new Schema<ILedgerEntry>(
+  {
+    transactionId: {
+      type: Schema.Types.ObjectId,
+      ref: "Transaction",
+      required: true,
+      immutable: true,
+    },
+
+    accountKind: {
+      type: String,
+      enum: LEDGER_ACCOUNT_KINDS,
+      required: true,
+      immutable: true,
+    },
+
+    accountId: {
+      type: Schema.Types.ObjectId,
+      required: true,
+      immutable: true,
+    },
+
+    direction: {
+      type: String,
+      enum: LEDGER_DIRECTIONS,
+      required: true,
+      immutable: true,
+    },
+
+    amount: {
+      type: Number,
+      required: true,
+      min: 1,
+      max: MAX_BALANCE,
+      immutable: true,
+      validate: {
+        validator: Number.isSafeInteger,
+        message: "Ledger amount must be an integer",
+      },
+    },
+
+    currency: {
+      type: String,
+      enum: ["INR"],
+      default: "INR",
+      required: true,
+      immutable: true,
+    },
+  },
+  {
+    timestamps: {
+      createdAt: true,
+      updatedAt: false,
+    },
+    versionKey: false,
+  }
+);
+
+ledgerSchema.index({
+  transactionId: 1,
+});
+
+ledgerSchema.index({
+  accountId: 1,
+  createdAt: -1,
+});
+
+export const LedgerEntry =
+  mongoose.model<ILedgerEntry>(
+    "LedgerEntry",
+    ledgerSchema
+  );
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\ledger\ledger.types.ts
+========================================
+
+import type { Types } from "mongoose";
+
+export const LEDGER_DIRECTIONS = [
+  "DEBIT",
+  "CREDIT",
+] as const;
+
+export const LEDGER_ACCOUNT_KINDS = [
+  "CUSTOMER",
+  "SYSTEM",
+] as const;
+
+export type LedgerDirection =
+  (typeof LEDGER_DIRECTIONS)[number];
+
+export type LedgerAccountKind =
+  (typeof LEDGER_ACCOUNT_KINDS)[number];
+
+export interface ILedgerEntry {
+  transactionId: Types.ObjectId;
+
+  accountKind: LedgerAccountKind;
+
+  accountId: Types.ObjectId;
+
+  direction: LedgerDirection;
+
+  amount: number;
+  currency: "INR";
+
+  createdAt: Date;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\ledger\system-ledger.ts
+========================================
+
+import { Types } from "mongoose";
+
+// Reserved internal ledger identifier.
+// It is NOT a customer bank account.
+export const SYSTEM_FUNDING_ACCOUNT_ID =
+  new Types.ObjectId("000000000000000000000001");
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\notifications\notification.controller.ts
+========================================
+
+import { z } from "zod";
+
+import { asyncHandler } from "../../utils/asyncHandler.js";
+import { ApiError } from "../../utils/ApiError.js";
+import { ApiResponse } from "../../utils/ApiResponse.js";
+
+import {
+  getNotifications,
+  getUnreadCount,
+  markNotificationAsRead,
+  markAllNotificationsAsRead,
+} from "./notification.service.js";
+
+const querySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+}).strict();
+
+const idSchema = z.string().regex(/^[a-fA-F0-9]{24}$/);
+
+export const getNotificationsController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = querySchema.safeParse(req.query);
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid query parameters");
+    }
+
+    const notifications = await getNotifications(
+      req.user.id,
+      parsed.data.limit
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        notifications,
+        "Notifications fetched successfully"
+      )
+    );
+  }
+);
+
+export const getUnreadCountController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const count = await getUnreadCount(req.user.id);
+
+    res.status(200).json(
+      new ApiResponse(200, { count }, "Unread count fetched")
+    );
+  }
+);
+
+export const markAsReadController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = idSchema.safeParse(
+      req.params.notificationId
+    );
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid notification ID");
+    }
+
+    const result = await markNotificationAsRead(
+      req.user.id,
+      parsed.data
+    );
+
+    res.status(200).json(
+      new ApiResponse(200, result, "Notification marked as read")
+    );
+  }
+);
+
+export const markAllAsReadController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const result = await markAllNotificationsAsRead(
+      req.user.id
+    );
+
+    res.status(200).json(
+      new ApiResponse(200, result, "All notifications marked as read")
+    );
+  }
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\notifications\notification.model.ts
+========================================
+
+import { Schema, model, Types } from "mongoose";
+
+export interface INotification {
+  userId: Types.ObjectId;
+  transactionId: Types.ObjectId;
+  eventId: Types.ObjectId;
+
+  type: "TRANSACTION";
+
+  title: string;
+  message: string;
+
+  isRead: boolean;
+  readAt: Date | null;
+
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const notificationSchema = new Schema<INotification>(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      immutable: true,
+    },
+
+    transactionId: {
+      type: Schema.Types.ObjectId,
+      ref: "Transaction",
+      required: true,
+      immutable: true,
+    },
+
+    eventId: {
+      type: Schema.Types.ObjectId,
+      ref: "OutboxEvent",
+      required: true,
+      immutable: true,
+    },
+
+    type: {
+      type: String,
+      enum: ["TRANSACTION"],
+      default: "TRANSACTION",
+    },
+
+    title: {
+      type: String,
+      required: true,
+      maxlength: 100,
+    },
+
+    message: {
+      type: String,
+      required: true,
+      maxlength: 500,
+    },
+
+    isRead: {
+      type: Boolean,
+      default: false,
+    },
+
+    readAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  {
+    timestamps: true,
+    versionKey: false,
+  }
+);
+
+notificationSchema.index(
+  { userId: 1, eventId: 1 },
+  { unique: true }
+);
+
+notificationSchema.index({
+  userId: 1,
+  createdAt: -1,
+  _id: -1,
+});
+
+notificationSchema.index({
+  userId: 1,
+  isRead: 1,
+});
+
+export const Notification = model<INotification>(
+  "Notification",
+  notificationSchema
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\notifications\notification.routes.ts
+========================================
+
+import { Router } from "express";
+import { authenticate } from "../../middleware/auth.middleware.js";
+
+import {
+  getNotificationsController,
+  getUnreadCountController,
+  markAsReadController,
+  markAllAsReadController,
+} from "./notification.controller.js";
+
+const router = Router();
+
+router.use(authenticate);
+
+router.get("/", getNotificationsController);
+
+router.get("/unread-count", getUnreadCountController);
+
+router.patch("/read-all", markAllAsReadController);
+
+router.patch("/:notificationId/read", markAsReadController);
+
+export default router;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\notifications\notification.service.ts
+========================================
+
+import mongoose, { Types } from "mongoose";
+
+import { Notification } from "./notification.model.js";
+import { OutboxEvent } from "../outbox/outbox.model.js";
+import { Transaction } from "../transactions/transaction.model.js";
+import { Account } from "../account/account.model.js";
+import { ApiError } from "../../utils/ApiError.js";
+
+export async function processTransactionNotification(
+  eventId: string,
+  transactionId: string
+) {
+  await mongoose.connection.transaction(async session => {
+    const event = await OutboxEvent.findOne({
+      _id: eventId,
+      transactionId,
+    }).session(session);
+
+    if (!event) {
+      throw new Error("Outbox event not found");
+    }
+
+    if (event.status === "COMPLETED") return;
+
+    const transaction = await Transaction.findById(
+      transactionId
+    ).session(session);
+
+    if (!transaction) {
+      throw new Error("Transaction not found");
+    }
+
+    const amount = new Intl.NumberFormat("en-IN", {
+      style: "currency",
+      currency: "INR",
+    }).format(transaction.amount / 100);
+
+    const recipients = new Map<string, {
+      title: string;
+      message: string;
+    }>();
+
+    if (transaction.type === "DEPOSIT") {
+      recipients.set(transaction.userId.toString(), {
+        title: "Deposit successful",
+        message: `${amount} credited to your account.`,
+      });
+    }
+
+    if (transaction.type === "WITHDRAWAL") {
+      recipients.set(transaction.userId.toString(), {
+        title: "Withdrawal successful",
+        message: `${amount} debited from your account.`,
+      });
+    }
+
+    if (transaction.type === "TRANSFER") {
+      const receiver = await Account.findById(
+        transaction.destinationAccountId
+      ).session(session);
+
+      if (!receiver) {
+        throw new Error("Receiver account not found");
+      }
+
+      const senderId = transaction.userId.toString();
+      const receiverId = receiver.userId.toString();
+
+      if (senderId === receiverId) {
+        recipients.set(senderId, {
+          title: "Internal transfer successful",
+          message: `${amount} transferred between your accounts.`,
+        });
+      } else {
+        recipients.set(senderId, {
+          title: "Transfer successful",
+          message: `${amount} sent successfully.`,
+        });
+
+        recipients.set(receiverId, {
+          title: "Money received",
+          message: `${amount} credited to your account.`,
+        });
+      }
+    }
+
+    for (const [userId, content] of recipients) {
+      await Notification.updateOne(
+        {
+          userId: new Types.ObjectId(userId),
+          eventId: event._id,
+        },
+        {
+          $setOnInsert: {
+            userId: new Types.ObjectId(userId),
+            eventId: event._id,
+            transactionId: transaction._id,
+            type: "TRANSACTION",
+            title: content.title,
+            message: content.message,
+            isRead: false,
+            readAt: null,
+          },
+        },
+        {
+          upsert: true,
+          session,
+        }
+      );
+    }
+
+    await OutboxEvent.updateOne(
+      { _id: event._id },
+      {
+        $set: {
+          status: "COMPLETED",
+          completedAt: new Date(),
+          lockedUntil: null,
+          lockToken: null,
+          lastError: null,
+        },
+      },
+      { session }
+    );
+  });
+}
+
+export async function getNotifications(
+  userId: string,
+  limit = 20
+) {
+  return Notification.find({
+    userId: new Types.ObjectId(userId),
+  })
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(limit)
+    .select("-eventId -userId")
+    .lean();
+}
+
+export async function getUnreadCount(userId: string) {
+  return Notification.countDocuments({
+    userId: new Types.ObjectId(userId),
+    isRead: false,
+  });
+}
+
+export async function markNotificationAsRead(
+  userId: string,
+  notificationId: string
+) {
+  const filter = {
+    _id: new Types.ObjectId(notificationId),
+    userId: new Types.ObjectId(userId),
+  };
+
+  const notification = await Notification.findOneAndUpdate(
+    { ...filter, isRead: false },
+    {
+      $set: {
+        isRead: true,
+        readAt: new Date(),
+      },
+    },
+    { returnDocument: "after" }
+  );
+
+  const result = notification ??
+    await Notification.findOne(filter);
+
+  if (!result) {
+    throw new ApiError(404, "Notification not found");
+  }
+
+  return {
+    id: result._id,
+    isRead: result.isRead,
+    readAt: result.readAt,
+  };
+}
+
+export async function markAllNotificationsAsRead(
+  userId: string
+) {
+  const result = await Notification.updateMany(
+    {
+      userId: new Types.ObjectId(userId),
+      isRead: false,
+    },
+    {
+      $set: {
+        isRead: true,
+        readAt: new Date(),
+      },
+    }
+  );
+
+  return { updatedCount: result.modifiedCount };
+}
+ 
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\outbox\outbox.model.ts
+========================================
+import { Schema, model } from "mongoose";
+import type { IOutboxEvent } from "./outbox.types.js";
+
+const outboxSchema = new Schema<IOutboxEvent>(
+  {
+    eventType: {
+      type: String,
+      enum: ["TRANSACTION_COMPLETED"],
+      required: true,
+      immutable: true,
+    },
+
+    transactionId: {
+      type: Schema.Types.ObjectId,
+      ref: "Transaction",
+      required: true,
+      immutable: true,
+    },
+
+    status: {
+      type: String,
+      enum: [
+        "PENDING",
+        "PROCESSING",
+        "PUBLISHED",
+        "COMPLETED",
+        "FAILED",
+      ],
+      default: "PENDING",
+    },
+
+    attempts: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
+    nextAttemptAt: {
+      type: Date,
+      default: Date.now,
+    },
+
+    lockedUntil: {
+      type: Date,
+      default: null,
+    },
+
+    lockToken: {
+      type: String,
+      default: null,
+    },
+
+    publishedAt: {
+      type: Date,
+      default: null,
+    },
+
+    completedAt: {
+      type: Date,
+      default: null,
+    },
+
+    lastError: {
+      type: String,
+      default: null,
+    },
+  },
+  {
+    timestamps: true,
+    versionKey: false,
+  }
+);
+
+outboxSchema.index(
+  { transactionId: 1, eventType: 1 },
+  { unique: true }
+);
+
+outboxSchema.index({
+  status: 1,
+  nextAttemptAt: 1,
+});
+
+outboxSchema.index({
+  status: 1,
+  lockedUntil: 1,
+});
+
+outboxSchema.index({
+  status: 1,
+  publishedAt: 1,
+});
+
+export const OutboxEvent = model<IOutboxEvent>(
+  "OutboxEvent",
+  outboxSchema
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\outbox\outbox.publisher.ts
+========================================
+
+import { randomUUID } from "node:crypto";
+import { OutboxEvent } from "./outbox.model.js";
+import {
+  enqueueNotification,
+  getNotificationQueue,
+} from "../../queues/queue.service.js";
+import type { IOutboxEvent } from "./outbox.types.js";
+
+const LOCK_DURATION = 60_000;
+const MAX_ATTEMPTS = 10;
+const RECONCILE_AFTER = 120_000;
+
+export async function publishNextEvent(): Promise<boolean> {
+  const now = new Date();
+  const lockToken = randomUUID();
+
+  const event = await OutboxEvent.findOneAndUpdate(
+    {
+      attempts: { $lt: MAX_ATTEMPTS },
+      $or: [
+        {
+          status: "PENDING",
+          nextAttemptAt: { $lte: now },
+        },
+        {
+          status: "PROCESSING",
+          lockedUntil: { $lte: now },
+        },
+        {
+          status: "PUBLISHED",
+          publishedAt: {
+            $lte: new Date(Date.now() - RECONCILE_AFTER),
+          },
+        },
+      ],
+    },
+    {
+      $set: {
+        status: "PROCESSING",
+        lockToken,
+        lockedUntil: new Date(
+          Date.now() + LOCK_DURATION
+        ),
+      },
+      $inc: { attempts: 1 },
+    },
+    {
+      returnDocument: "after",
+      sort: { createdAt: 1 },
+    }
+  );
+
+  if (!event) return false;
+
+  const filter = {
+  _id: event._id,
+  status: "PROCESSING",
+  lockToken,
+} satisfies Partial<IOutboxEvent> & {
+  _id: typeof event._id;
+};
+
+  try {
+    const eventId = event._id.toString();
+
+    const queue = getNotificationQueue();
+
+    const existingJob = await queue.getJob(
+      `notification-${eventId}`
+    );
+
+    if (existingJob) {
+      const state = await existingJob.getState();
+
+      if (state === "failed") {
+        await existingJob.retry();
+      } else if (state === "completed") {
+        await existingJob.remove();
+
+        await enqueueNotification({
+          eventId,
+          transactionId: event.transactionId.toString(),
+        });
+      }
+    } else {
+      await enqueueNotification({
+        eventId,
+        transactionId: event.transactionId.toString(),
+      });
+    }
+
+    await OutboxEvent.updateOne(filter, {
+      $set: {
+        status: "PUBLISHED",
+        publishedAt: new Date(),
+        lockedUntil: null,
+        lockToken: null,
+        lastError: null,
+      },
+    });
+
+    return true;
+
+  } catch {
+    const failed = event.attempts >= MAX_ATTEMPTS;
+
+    const delay = Math.min(
+      1000 * 2 ** event.attempts,
+      300_000
+    );
+
+    await OutboxEvent.updateOne(filter, {
+      $set: {
+        status: failed ? "FAILED" : "PENDING",
+        nextAttemptAt: new Date(Date.now() + delay),
+        lockedUntil: null,
+        lockToken: null,
+        lastError: "Queue publishing failed",
+      },
+    });
+
+    return true;
+  }
+}
+
+let timer: ReturnType<typeof setInterval> | undefined;
+let activeRun: Promise<void> | undefined;
+
+async function publishBatch(): Promise<void> {
+  // Recover exhausted events after their lease expires.
+  await OutboxEvent.updateMany(
+    {
+      attempts: { $gte: MAX_ATTEMPTS },
+      $or: [
+        { status: "PENDING" },
+        {
+          status: "PROCESSING",
+          lockedUntil: { $lte: new Date() },
+        },
+        {
+          status: "PUBLISHED",
+          publishedAt: {
+            $lte: new Date(Date.now() - RECONCILE_AFTER),
+          },
+        },
+      ],
+    },
+    {
+      $set: {
+        status: "FAILED",
+        lockedUntil: null,
+        lockToken: null,
+        lastError: "Retry limit reached",
+      },
+    }
+  );
+
+  for (let i = 0; i < 20; i++) {
+    const published = await publishNextEvent();
+
+    if (!published) break;
+  }
+}
+
+export function startOutboxPublisher() {
+  if (timer) return;
+
+  const tick = () => {
+    if (activeRun) return;
+
+    activeRun = publishBatch()
+      .catch(() => {
+        console.error("Outbox publisher failed");
+      })
+      .finally(() => {
+        activeRun = undefined;
+      });
+  };
+
+  timer = setInterval(tick, 3000);
+
+  tick();
+
+  console.log("Outbox publisher started");
+}
+
+export async function stopOutboxPublisher() {
+  if (timer) {
+    clearInterval(timer);
+    timer = undefined;
+  }
+
+  await activeRun;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\outbox\outbox.service.ts
+========================================
+import type { ClientSession, Types } from "mongoose";
+import { OutboxEvent } from "./outbox.model.js";
+
+export async function createTransactionEvent(
+  transactionId: Types.ObjectId,
+  session: ClientSession
+) {
+  const [event] = await OutboxEvent.create(
+    [
+      {
+        eventType: "TRANSACTION_COMPLETED",
+        transactionId,
+        status: "PENDING",
+        attempts: 0,
+        nextAttemptAt: new Date(),
+      },
+    ],
+    { session }
+  );
+
+  if (!event) {
+    throw new Error("Failed to create outbox event");
+  }
+
+  return event;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\outbox\outbox.types.ts
+========================================
+import type { Types } from "mongoose";
+
+export type OutboxEventType =
+  "TRANSACTION_COMPLETED";
+
+export type OutboxStatus =
+  | "PENDING"
+  | "PROCESSING"
+  | "PUBLISHED"
+  | "COMPLETED"
+  | "FAILED";
+
+export interface IOutboxEvent {
+  eventType: OutboxEventType;
+  transactionId: Types.ObjectId;
+  status: OutboxStatus;
+  attempts: number;
+  nextAttemptAt: Date;
+  lockedUntil: Date | null;
+  lockToken: string | null;
+  publishedAt: Date | null;
+  completedAt: Date | null;
+  lastError: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\statements\statement.controller.ts
+========================================
+import { z } from "zod";
+
+import { asyncHandler } from "../../utils/asyncHandler.js";
+import { ApiError } from "../../utils/ApiError.js";
+import { ApiResponse } from "../../utils/ApiResponse.js";
+
+import {
+  requestStatement,
+  getStatements,
+  getStatementById,
+  downloadStatement,
+} from "./statement.service.js";
+
+const idSchema = z.string().regex(/^[a-fA-F0-9]{24}$/);
+
+const statementSchema = z.object({
+  accountId: idSchema,
+  fromDate: z.iso.datetime(),
+  toDate: z.iso.datetime(),
+}).strict();
+
+export const requestStatementController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = statementSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid statement request");
+    }
+
+    const result = await requestStatement(
+      req.user.id,
+      parsed.data
+    );
+
+    res.status(202).json(
+      new ApiResponse(
+        202,
+        result,
+        "Statement generation requested"
+      )
+    );
+  }
+);
+
+export const getStatementsController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const statements = await getStatements(req.user.id);
+
+    res.status(200).json(
+      new ApiResponse(200, statements, "Statements fetched")
+    );
+  }
+);
+
+export const getStatementController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = idSchema.safeParse(req.params.statementId);
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid statement ID");
+    }
+
+    const statement = await getStatementById(
+      req.user.id,
+      parsed.data
+    );
+
+    res.status(200).json(
+      new ApiResponse(200, statement, "Statement fetched")
+    );
+  }
+);
+
+export const downloadStatementController = asyncHandler(
+  async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = idSchema.safeParse(req.params.statementId);
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid statement ID");
+    }
+
+    const pdf = await downloadStatement(
+      req.user.id,
+      parsed.data
+    );
+
+    res.setHeader("Content-Type", "application/pdf");
+
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="FinLedger-${parsed.data}.pdf"`
+    );
+
+    res.setHeader("Cache-Control", "private, no-store");
+
+    res.status(200).send(pdf);
+  }
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\statements\statement.model.ts
+========================================
+import { Schema, model, Types } from "mongoose";
+
+export type StatementStatus =
+  | "PENDING"
+  | "PROCESSING"
+  | "COMPLETED"
+  | "FAILED";
+
+export interface IStatement {
+  userId: Types.ObjectId;
+  accountId: Types.ObjectId;
+  fromDate: Date;
+  toDate: Date;
+  status: StatementStatus;
+  pdfData: Buffer | null;
+  error: string | null;
+  completedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+const statementSchema = new Schema<IStatement>(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      immutable: true,
+    },
+
+    accountId: {
+      type: Schema.Types.ObjectId,
+      ref: "Account",
+      required: true,
+      immutable: true,
+    },
+
+    fromDate: {
+      type: Date,
+      required: true,
+    },
+
+    toDate: {
+      type: Date,
+      required: true,
+    },
+
+    status: {
+      type: String,
+      enum: [
+        "PENDING",
+        "PROCESSING",
+        "COMPLETED",
+        "FAILED",
+      ],
+      default: "PENDING",
+    },
+
+    pdfData: {
+      type: Buffer,
+      default: null,
+      select: false,
+    },
+
+    error: {
+      type: String,
+      default: null,
+    },
+
+    completedAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  {
+    timestamps: true,
+    versionKey: false,
+  }
+);
+
+statementSchema.index({
+  userId: 1,
+  createdAt: -1,
+});
+
+statementSchema.index({
+  status: 1,
+  updatedAt: 1,
+});
+
+export const Statement = model<IStatement>(
+  "Statement",
+  statementSchema
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\statements\statement.publisher.ts
+========================================
+import { Statement } from "./statement.model.js";
+
+import {
+  enqueueStatement,
+  getStatementQueue,
+} from "../../queues/queue.service.js";
+
+let timer: ReturnType<typeof setInterval> | undefined;
+let activeRun: Promise<void> | undefined;
+
+async function publishStatements() {
+  const statements = await Statement.find({
+    status: { $in: ["PENDING", "PROCESSING"] },
+  })
+    .sort({ updatedAt: 1 })
+    .limit(20)
+    .select("_id")
+    .lean();
+
+  const queue = getStatementQueue();
+
+  for (const statement of statements) {
+    const statementId = statement._id.toString();
+
+    try {
+      const job = await queue.getJob(
+        `statement-${statementId}`
+      );
+
+      if (!job) {
+        await enqueueStatement({ statementId });
+        continue;
+      }
+
+      const state = await job.getState();
+
+      if (state === "failed") {
+        await Statement.updateOne(
+          {
+            _id: statementId,
+            status: { $in: ["PENDING", "PROCESSING"] },
+          },
+          {
+            $set: {
+              status: "FAILED",
+              error: "Statement retry limit reached",
+            },
+          }
+        );
+      }
+
+      if (state === "completed") {
+        const pending = await Statement.exists({
+          _id: statementId,
+          status: { $in: ["PENDING", "PROCESSING"] },
+        });
+
+        if (pending) {
+          await job.remove();
+          await enqueueStatement({ statementId });
+        }
+      }
+    } catch {
+      console.warn("Statement publishing failed");
+    }
+  }
+}
+
+export function startStatementPublisher() {
+  if (timer) return;
+
+  const tick = () => {
+    if (activeRun) return;
+
+    activeRun = publishStatements()
+      .catch(() => {
+        console.error("Statement publisher error");
+      })
+      .finally(() => {
+        activeRun = undefined;
+      });
+  };
+
+  timer = setInterval(tick, 5000);
+
+  tick();
+
+  console.log("Statement publisher started");
+}
+
+export async function stopStatementPublisher() {
+  if (timer) {
+    clearInterval(timer);
+    timer = undefined;
+  }
+
+  await activeRun;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\statements\statement.routes.ts
+========================================
+import { Router } from "express";
+import { authenticate } from "../../middleware/auth.middleware.js";
+
+import {
+  requestStatementController,
+  getStatementsController,
+  getStatementController,
+  downloadStatementController,
+} from "./statement.controller.js";
+
+const router = Router();
+
+router.use(authenticate);
+
+router.post("/", requestStatementController);
+
+router.get("/", getStatementsController);
+
+router.get("/:statementId", getStatementController);
+
+router.get(
+  "/:statementId/download",
+  downloadStatementController
+);
+
+export default router;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\statements\statement.service.ts
+========================================
+import { Types } from "mongoose";
+import PDFDocument from "pdfkit";
+
+import { Statement } from "./statement.model.js";
+import { Account } from "../account/account.model.js";
+import { LedgerEntry } from "../ledger/ledger.model.js";
+
+import { ApiError } from "../../utils/ApiError.js";
+import { env } from "../../config/env.js";
+
+const MAX_TRANSACTIONS = 2000;
+const MAX_PDF_SIZE = 5 * 1024 * 1024;
+const MAX_DATE_RANGE = 90 * 24 * 60 * 60 * 1000;
+
+interface StatementInput {
+  accountId: string;
+  fromDate: string;
+  toDate: string;
+}
+
+function formatMoney(amount: number): string {
+  return `INR ${(amount / 100).toFixed(2)}`;
+}
+
+export async function requestStatement(
+  userId: string,
+  input: StatementInput
+) {
+  if (!env.QUEUE_ENABLED) {
+    throw new ApiError(503, "Statement generation unavailable");
+  }
+
+  const fromDate = new Date(input.fromDate);
+  const toDate = new Date(input.toDate);
+
+  if (
+    !Number.isFinite(fromDate.getTime()) ||
+    !Number.isFinite(toDate.getTime()) ||
+    fromDate >= toDate ||
+    toDate.getTime() > Date.now() ||
+    toDate.getTime() - fromDate.getTime() > MAX_DATE_RANGE
+  ) {
+    throw new ApiError(400, "Invalid statement date range");
+  }
+
+  const account = await Account.findOne({
+    _id: input.accountId,
+    userId: new Types.ObjectId(userId),
+  });
+
+  if (!account) {
+    throw new ApiError(404, "Account not found");
+  }
+
+  const statement = await Statement.create({
+    userId: new Types.ObjectId(userId),
+    accountId: account._id,
+    fromDate,
+    toDate,
+    status: "PENDING",
+  });
+
+  return {
+    id: statement._id,
+    status: statement.status,
+    fromDate,
+    toDate,
+  };
+}
+
+export async function getStatements(userId: string) {
+  return Statement.find({
+    userId: new Types.ObjectId(userId),
+  })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .select("-pdfData -userId")
+    .lean();
+}
+
+export async function getStatementById(
+  userId: string,
+  statementId: string
+) {
+  const statement = await Statement.findOne({
+    _id: statementId,
+    userId: new Types.ObjectId(userId),
+  }).select("-pdfData -userId");
+
+  if (!statement) {
+    throw new ApiError(404, "Statement not found");
+  }
+
+  return statement;
+}
+
+export async function downloadStatement(
+  userId: string,
+  statementId: string
+) {
+  const statement = await Statement.findOne({
+    _id: statementId,
+    userId: new Types.ObjectId(userId),
+  }).select("+pdfData");
+
+  if (!statement) {
+    throw new ApiError(404, "Statement not found");
+  }
+
+  if (
+    statement.status !== "COMPLETED" ||
+    !statement.pdfData
+  ) {
+    throw new ApiError(409, "Statement is not ready");
+  }
+
+  return statement.pdfData;
+}
+
+export async function generateStatement(
+  statementId: string
+) {
+  const statement = await Statement.findOneAndUpdate(
+    {
+      _id: statementId,
+      status: { $in: ["PENDING", "PROCESSING"] },
+    },
+    {
+      $set: {
+        status: "PROCESSING",
+        error: null,
+      },
+    },
+    { returnDocument: "after" }
+  );
+
+  if (!statement) return;
+
+  const account = await Account.findOne({
+    _id: statement.accountId,
+    userId: statement.userId,
+  });
+
+  if (!account) {
+    throw new Error("Account not found");
+  }
+
+  // Calculate opening balance from historical ledger.
+  const openingResult = await LedgerEntry.aggregate([
+    {
+      $match: {
+        accountId: account._id,
+        accountKind: "CUSTOMER",
+        createdAt: { $lt: statement.fromDate },
+      },
+    },
+    {
+      $group: {
+        _id: null,
+        balance: {
+          $sum: {
+            $cond: [
+              { $eq: ["$direction", "CREDIT"] },
+              "$amount",
+              { $multiply: ["$amount", -1] },
+            ],
+          },
+        },
+      },
+    },
+  ]);
+
+  const openingBalance: number =
+    openingResult[0]?.balance ?? 0;
+
+  const entries = await LedgerEntry.find({
+    accountId: account._id,
+    accountKind: "CUSTOMER",
+    createdAt: {
+      $gte: statement.fromDate,
+      $lte: statement.toDate,
+    },
+  })
+    .sort({ createdAt: 1, _id: 1 })
+    .limit(MAX_TRANSACTIONS + 1)
+    .lean();
+
+  if (entries.length > MAX_TRANSACTIONS) {
+    await Statement.updateOne(
+      { _id: statementId, status: "PROCESSING" },
+      {
+        $set: {
+          status: "FAILED",
+          error: "Too many transactions. Select a shorter date range.",
+        },
+      }
+    );
+
+    return;
+  }
+
+  let totalCredit = 0;
+  let totalDebit = 0;
+
+  for (const entry of entries) {
+    if (entry.direction === "CREDIT") {
+      totalCredit += entry.amount;
+    } else {
+      totalDebit += entry.amount;
+    }
+  }
+
+  const closingBalance =
+    openingBalance + totalCredit - totalDebit;
+
+  const pdf = await new Promise<Buffer>(
+    (resolve, reject) => {
+      const doc = new PDFDocument({
+        size: "A4",
+        margin: 45,
+        bufferPages: true,
+      });
+
+      const chunks: Buffer[] = [];
+      let size = 0;
+
+      doc.on("data", (chunk: Buffer) => {
+        size += chunk.length;
+
+        if (size > MAX_PDF_SIZE) {
+          doc.destroy(new Error("PDF size limit exceeded"));
+          return;
+        }
+
+        chunks.push(chunk);
+      });
+
+      doc.on("end", () => {
+        resolve(Buffer.concat(chunks));
+      });
+
+      doc.on("error", reject);
+
+      doc
+        .fontSize(28)
+        .fillColor("#2563eb")
+        .text("FinLedger");
+
+      doc
+        .fontSize(10)
+        .fillColor("#64748b")
+        .text("SIMULATED BANKING - DEMO STATEMENT");
+
+      doc.moveDown();
+
+      doc
+        .fontSize(18)
+        .fillColor("#111827")
+        .text("Account Statement");
+
+      doc.moveDown();
+
+      doc.fontSize(11);
+
+      doc.text(`Account: XXXX${account.accountNumber.slice(-4)}`);
+      doc.text(`Account type: ${account.accountType}`);
+      doc.text(`From: ${statement.fromDate.toISOString()}`);
+      doc.text(`To: ${statement.toDate.toISOString()}`);
+
+      doc.moveDown();
+
+      doc.text(`Opening balance: ${formatMoney(openingBalance)}`);
+      doc.text(`Total credits: ${formatMoney(totalCredit)}`);
+      doc.text(`Total debits: ${formatMoney(totalDebit)}`);
+      doc.text(`Closing balance: ${formatMoney(closingBalance)}`);
+
+      doc.moveDown();
+
+      function drawHeader() {
+        const y = doc.y;
+
+        doc
+          .rect(45, y, 505, 25)
+          .fill("#1e293b");
+
+        doc.fillColor("#ffffff").fontSize(9);
+
+        doc.text("Date (UTC)", 50, y + 8);
+        doc.text("Type", 150, y + 8);
+        doc.text("Amount", 250, y + 8);
+        doc.text("Balance", 390, y + 8);
+
+        doc.y = y + 30;
+      }
+
+      drawHeader();
+
+      let runningBalance = openingBalance;
+
+      for (const entry of entries) {
+        if (doc.y > 740) {
+          doc.addPage();
+          drawHeader();
+        }
+
+        runningBalance +=
+          entry.direction === "CREDIT"
+            ? entry.amount
+            : -entry.amount;
+
+        const y = doc.y;
+
+        doc.fillColor("#111827").fontSize(9);
+
+        doc.text(
+          entry.createdAt.toISOString().slice(0, 10),
+          50,
+          y
+        );
+
+        doc.text(entry.direction, 150, y);
+        doc.text(formatMoney(entry.amount), 250, y);
+        doc.text(formatMoney(runningBalance), 390, y);
+
+        doc.y = y + 23;
+      }
+
+      doc.moveDown();
+
+      doc
+        .fontSize(9)
+        .fillColor("#64748b")
+        .text(
+          "This statement contains simulated transactions only.",
+          45,
+          doc.y
+        );
+
+      doc.end();
+    }
+  );
+
+  await Statement.updateOne(
+    {
+      _id: statementId,
+      status: "PROCESSING",
+    },
+    {
+      $set: {
+        pdfData: pdf,
+        status: "COMPLETED",
+        completedAt: new Date(),
+        error: null,
+      },
+    }
+  );
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\transactions\transaction.controller.ts
+========================================
+
+import type {
+  Request,
+  Response,
+} from "express";
+
+import { asyncHandler } from "../../utils/asyncHandler.js";
+import { ApiError } from "../../utils/ApiError.js";
+import { ApiResponse } from "../../utils/ApiResponse.js";
+
+import {
+  depositSchema,
+  withdrawalSchema,
+  transferSchema,
+  transactionHistorySchema,
+  transactionIdSchema,
+} from "./transaction.validation.js";
+
+import {
+  depositMoney,
+  withdrawMoney,
+  transferMoney,
+  getTransactionHistory,
+  getTransactionById,
+} from "./transaction.service.js";
+
+
+export const depositController = asyncHandler(
+  async (req: Request, res: Response) => {
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = depositSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid deposit request");
+    }
+
+    const idempotencyKey =
+      req.header("Idempotency-Key");
+
+    if (
+      !idempotencyKey ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(idempotencyKey)
+    ) {
+      throw new ApiError(
+        400,
+        "Valid Idempotency-Key header required"
+      );
+    }
+
+    const transaction = await depositMoney(
+      req.user.id,
+      parsed.data,
+      idempotencyKey
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          id: transaction._id.toString(),
+          type: transaction.type,
+          amount: transaction.amount,
+          currency: transaction.currency,
+          status: transaction.status,
+          createdAt: transaction.createdAt,
+        },
+        "Deposit completed successfully"
+      )
+    );
+  }
+);
+
+
+export const withdrawalController = asyncHandler(
+  async (req: Request, res: Response) => {
+
+    if (!req.user) {
+      throw new ApiError(
+        401,
+        "Authentication required"
+      );
+    }
+
+    const parsed = withdrawalSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      throw new ApiError(
+        400,
+        "Invalid withdrawal request"
+      );
+    }
+
+    const idempotencyKey =
+      req.header("Idempotency-Key");
+
+    if (
+      !idempotencyKey ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(idempotencyKey)
+    ) {
+      throw new ApiError(
+        400,
+        "Valid Idempotency-Key header required"
+      );
+    }
+
+    const transaction = await withdrawMoney(
+      req.user.id,
+      parsed.data,
+      idempotencyKey
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          id: transaction._id.toString(),
+          type: transaction.type,
+          amount: transaction.amount,
+          currency: transaction.currency,
+          status: transaction.status,
+          createdAt: transaction.createdAt,
+        },
+        "Withdrawal completed successfully"
+      )
+    );
+  }
+);
+
+
+
+export const transferController = asyncHandler(
+  async (req: Request, res: Response) => {
+
+    if (!req.user) {
+      throw new ApiError(
+        401,
+        "Authentication required"
+      );
+    }
+
+    const parsed = transferSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      throw new ApiError(
+        400,
+        "Invalid transfer request"
+      );
+    }
+
+    const idempotencyKey = req.header(
+      "Idempotency-Key"
+    );
+
+    if (
+      !idempotencyKey ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(idempotencyKey)
+    ) {
+      throw new ApiError(
+        400,
+        "Valid Idempotency-Key header required"
+      );
+    }
+
+    const transaction = await transferMoney(
+      req.user.id,
+      parsed.data,
+      idempotencyKey
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          id: transaction._id.toString(),
+          type: transaction.type,
+          sourceAccountId: transaction.sourceAccountId,
+          destinationAccountId: transaction.destinationAccountId,
+          amount: transaction.amount,
+          currency: transaction.currency,
+          status: transaction.status,
+          createdAt: transaction.createdAt,
+        },
+        "Transfer completed successfully"
+      )
+    );
+  }
+);
+
+
+export const getTransactionHistoryController =
+  asyncHandler(async (req: Request, res: Response) => {
+
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = transactionHistorySchema.safeParse(
+      req.query
+    );
+
+    if (!parsed.success) {
+      throw new ApiError(
+        400,
+        "Invalid transaction history filters"
+      );
+    }
+
+    const result = await getTransactionHistory(
+      req.user.id,
+      parsed.data
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        result,
+        "Transaction history fetched successfully"
+      )
+    );
+  });
+
+export const getTransactionByIdController =
+  asyncHandler(async (req: Request, res: Response) => {
+
+    if (!req.user) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const parsed = transactionIdSchema.safeParse(
+      req.params.transactionId
+    );
+
+    if (!parsed.success) {
+      throw new ApiError(400, "Invalid transaction ID");
+    }
+
+    const transaction = await getTransactionById(
+      req.user.id,
+      parsed.data
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        transaction,
+        "Transaction fetched successfully"
+      )
+    );
+  });
+
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\transactions\transaction.model.ts
+========================================
+
+import mongoose, { Schema } from "mongoose";
+
+import {
+  TRANSACTION_TYPES,
+  TRANSACTION_STATUSES,
+} from "./transaction.types.js";
+
+import type {
+  ITransaction,
+} from "./transaction.types.js";
+
+import { MAX_BALANCE } from "../../utils/money.js";
+
+const transactionSchema = new Schema<ITransaction>(
+  {
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      immutable: true,
+    },
+
+    type: {
+      type: String,
+      enum: TRANSACTION_TYPES,
+      required: true,
+      immutable: true,
+    },
+
+    sourceAccountId: {
+      type: Schema.Types.ObjectId,
+      ref: "Account",
+      default: null,
+      immutable: true,
+    },
+
+    destinationAccountId: {
+      type: Schema.Types.ObjectId,
+      ref: "Account",
+      default: null,
+      immutable: true,
+    },
+
+    amount: {
+      type: Number,
+      required: true,
+      min: 1,
+      max: MAX_BALANCE,
+      immutable: true,
+      validate: {
+        validator: Number.isSafeInteger,
+        message: "Amount must be an integer",
+      },
+    },
+
+    currency: {
+      type: String,
+      enum: ["INR"],
+      default: "INR",
+      required: true,
+      immutable: true,
+    },
+
+    idempotencyKey: {
+      type: String,
+      required: true,
+      immutable: true,
+    },
+
+    requestHash: {
+      type: String,
+      required: true,
+      immutable: true,
+    },
+
+    status: {
+      type: String,
+      enum: TRANSACTION_STATUSES,
+      default: "COMPLETED",
+      required: true,
+      immutable: true,
+    },
+  },
+  {
+    timestamps: true,
+    versionKey: false,
+  }
+);
+
+// One idempotency key per user.
+transactionSchema.index(
+  { userId: 1, idempotencyKey: 1 },
+  { unique: true }
+);
+
+transactionSchema.index({
+  sourceAccountId: 1,
+  createdAt: -1,
+  _id: -1,
+});
+
+transactionSchema.index({
+  destinationAccountId: 1,
+  createdAt: -1,
+  _id: -1,
+});
+
+export const Transaction =
+  mongoose.model<ITransaction>(
+    "Transaction",
+    transactionSchema
+  );
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\transactions\transaction.routes.ts
+========================================
+
+import { Router } from "express";
+
+import { authenticate } from "../../middleware/auth.middleware.js";
+
+import {
+  transactionRateLimiter,
+} from "../../middleware/distributedRateLimit.js";
+
+import {
+  depositController,
+  withdrawalController,
+  transferController,
+  getTransactionHistoryController,
+  getTransactionByIdController,
+} from "./transaction.controller.js";
+
+const router = Router();
+
+router.use(authenticate);
+
+router.post(
+  "/deposit",
+  transactionRateLimiter,
+  depositController
+);
+
+router.post(
+  "/withdraw",
+  transactionRateLimiter,
+  withdrawalController
+);
+
+router.post(
+  "/transfer",
+  transactionRateLimiter,
+  transferController
+);
+
+router.get(
+  "/",
+  getTransactionHistoryController
+);
+
+router.get(
+  "/:transactionId",
+  getTransactionByIdController
+);
+
+export default router;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\transactions\transaction.service.ts
+========================================
+
+import mongoose, { Types } from "mongoose";
+import { createHash } from "node:crypto";
+import { Account } from "../account/account.model.js";
+import { Transaction } from "./transaction.model.js";
+import { LedgerEntry } from "../ledger/ledger.model.js";
+import { SYSTEM_FUNDING_ACCOUNT_ID } from "../ledger/system-ledger.js";
+import {createTransactionEvent} from "../outbox/outbox.service.js";
+import {
+  MAX_BALANCE,
+  rupeesToPaise,
+} from "../../utils/money.js";
+import { ApiError } from "../../utils/ApiError.js";
+import {
+  encodeCursor,
+  decodeCursor,
+} from "../../utils/cursor.js";
+import type {
+  DepositInput,
+  WithdrawalInput,
+  TransactionHistoryInput,
+  TransferInput,
+} from "./transaction.validation.js";
+
+function buildRequestHash(
+  userId: string,
+  accountId: string,
+  amount: number,
+  type: "DEPOSIT" | "WITHDRAWAL" = "DEPOSIT"
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        userId,
+        accountId,
+        amount,
+        type,
+      })
+    )
+    .digest("hex");
+}
+
+function buildTransferRequestHash(
+  userId: string,
+  sourceAccountId: string,
+  destinationAccountId: string,
+  amount: number
+): string {
+
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        userId,
+        sourceAccountId,
+        destinationAccountId,
+        amount,
+        type: "TRANSFER",
+      })
+    )
+    .digest("hex");
+}
+
+export async function depositMoney(
+  userId: string,
+  input: DepositInput,
+  idempotencyKey: string
+) {
+  const amount = rupeesToPaise(input.amount);
+
+  if (amount <= 0 || amount > MAX_BALANCE) {
+    throw new ApiError(400, "Invalid deposit amount");
+  }
+
+  const ownerId = new Types.ObjectId(userId);
+  const accountId = new Types.ObjectId(input.accountId);
+
+  const requestHash = buildRequestHash(
+    userId,
+    accountId.toString(),
+    amount
+  );
+
+  // Check for a previously completed request.
+  const existing = await Transaction.findOne({
+    userId: ownerId,
+    idempotencyKey,
+  });
+
+  if (existing) {
+    if (existing.requestHash !== requestHash) {
+      throw new ApiError(
+        409,
+        "Idempotency key already used for another request"
+      );
+    }
+
+    return existing;
+  }
+
+  try {
+    return await mongoose.connection.transaction(
+      async (session) => {
+        // Recheck inside transaction.
+        const duplicate = await Transaction.findOne({
+          userId: ownerId,
+          idempotencyKey,
+        }).session(session);
+
+        if (duplicate) {
+          if (duplicate.requestHash !== requestHash) {
+            throw new ApiError(
+              409,
+              "Idempotency key already used for another request"
+            );
+          }
+
+          return duplicate;
+        }
+
+        // Atomic balance increment with ownership,
+        // account status and maximum balance checks.
+        const account = await Account.findOneAndUpdate(
+          {
+            _id: accountId,
+            userId: ownerId,
+            status: "ACTIVE",
+            balance: {
+              $gte: 0,
+              $lte: MAX_BALANCE - amount,
+            },
+          },
+          {
+            $inc: {
+              balance: amount,
+            },
+          },
+          {
+            session,
+            returnDocument: "after",
+          }
+        );
+
+        if (!account) {
+          throw new ApiError(
+            409,
+            "Account unavailable or balance limit exceeded"
+          );
+        }
+
+        const [transaction] = await Transaction.create(
+          [
+            {
+              userId: ownerId,
+              type: "DEPOSIT",
+              sourceAccountId: null,
+              destinationAccountId: accountId,
+              amount,
+              currency: "INR",
+              idempotencyKey,
+              requestHash,
+              status: "COMPLETED",
+            },
+          ],
+          { session }
+        );
+
+        if (!transaction) {
+          throw new Error("Transaction creation failed");
+        }
+
+        await LedgerEntry.create(
+  [
+    {
+      transactionId: transaction._id,
+      accountKind: "SYSTEM",
+      accountId: SYSTEM_FUNDING_ACCOUNT_ID,
+      direction: "DEBIT",
+      amount,
+      currency: "INR",
+    },
+    {
+      transactionId: transaction._id,
+      accountKind: "CUSTOMER",
+      accountId,
+      direction: "CREDIT",
+      amount,
+      currency: "INR",
+    },
+  ],
+  {
+    session,
+    ordered: true,
+  }
+);
+await createTransactionEvent(transaction._id, session);
+
+        return transaction;
+      }
+    );
+  } catch (error) {
+    if (process.env.NODE_ENV === "test") {
+  console.error("DEPOSIT SERVICE ERROR:", error);
+}
+    // Handle a concurrent request that committed
+    // the same idempotency key first.
+    const committed = await Transaction.findOne({
+      userId: ownerId,
+      idempotencyKey,
+    });
+
+    if (committed) {
+      if (committed.requestHash !== requestHash) {
+        throw new ApiError(
+          409,
+          "Idempotency key already used for another request"
+        );
+      }
+
+      return committed;
+    }
+
+    throw error;
+  }
+}
+
+
+
+export async function withdrawMoney(
+  userId: string,
+  input: WithdrawalInput,
+  idempotencyKey: string
+) {
+  const amount = rupeesToPaise(input.amount);
+
+  if (amount <= 0 || amount > MAX_BALANCE) {
+    throw new ApiError(400, "Invalid withdrawal amount");
+  }
+
+  const ownerId = new Types.ObjectId(userId);
+  const accountId = new Types.ObjectId(input.accountId);
+
+  const requestHash = buildRequestHash(
+    userId,
+    accountId.toString(),
+    amount,
+    "WITHDRAWAL"
+  );
+
+  // Check previously completed request.
+  const existing = await Transaction.findOne({
+    userId: ownerId,
+    idempotencyKey,
+  });
+
+  if (existing) {
+    if (existing.requestHash !== requestHash) {
+      throw new ApiError(
+        409,
+        "Idempotency key already used for another request"
+      );
+    }
+
+    return existing;
+  }
+
+  try {
+    return await mongoose.connection.transaction(
+      async (session) => {
+
+        // Recheck idempotency inside transaction.
+        const duplicate = await Transaction.findOne({
+          userId: ownerId,
+          idempotencyKey,
+        }).session(session);
+
+        if (duplicate) {
+          if (duplicate.requestHash !== requestHash) {
+            throw new ApiError(
+              409,
+              "Idempotency key already used for another request"
+            );
+          }
+
+          return duplicate;
+        }
+
+        // Check ownership and atomically deduct funds.
+        const account = await Account.findOneAndUpdate(
+          {
+            _id: accountId,
+            userId: ownerId,
+            status: "ACTIVE",
+            balance: {
+              $gte: amount,
+              $lte: MAX_BALANCE,
+            },
+          },
+          {
+            $inc: {
+              balance: -amount,
+            },
+          },
+          {
+            session,
+            returnDocument: "after",
+          }
+        );
+
+        if (!account) {
+          throw new ApiError(
+            409,
+            "Account unavailable or insufficient balance"
+          );
+        }
+
+        // Create withdrawal transaction.
+        const [transaction] = await Transaction.create(
+          [
+            {
+              userId: ownerId,
+              type: "WITHDRAWAL",
+              sourceAccountId: accountId,
+              destinationAccountId: null,
+              amount,
+              currency: "INR",
+              idempotencyKey,
+              requestHash,
+              status: "COMPLETED",
+            },
+          ],
+          { session }
+        );
+
+        if (!transaction) {
+          throw new Error(
+            "Withdrawal transaction creation failed"
+          );
+        }
+
+        // Create double-entry ledger records.
+        await LedgerEntry.create(
+          [
+            {
+              transactionId: transaction._id,
+              accountKind: "CUSTOMER",
+              accountId,
+              direction: "DEBIT",
+              amount,
+              currency: "INR",
+            },
+            {
+              transactionId: transaction._id,
+              accountKind: "SYSTEM",
+              accountId: SYSTEM_FUNDING_ACCOUNT_ID,
+              direction: "CREDIT",
+              amount,
+              currency: "INR",
+            },
+          ],
+          {
+            session,
+            ordered: true,
+          }
+        );
+        await createTransactionEvent(transaction._id, session);
+
+        return transaction;
+      }
+    );
+  } catch (error) {
+
+    // Handle concurrent idempotent requests.
+    const committed = await Transaction.findOne({
+      userId: ownerId,
+      idempotencyKey,
+    });
+
+    if (committed) {
+      if (committed.requestHash !== requestHash) {
+        throw new ApiError(
+          409,
+          "Idempotency key already used for another request"
+        );
+      }
+
+      return committed;
+    }
+
+    if (process.env.NODE_ENV === "test") {
+      console.error("WITHDRAWAL SERVICE ERROR:", error);
+    }
+
+    throw error;
+  }
+}
+
+
+export async function transferMoney(
+  userId: string,
+  input: TransferInput,
+  idempotencyKey: string
+) {
+
+  // 1. Convert rupees into paise
+  const amount = rupeesToPaise(input.amount);
+
+  if (amount <= 0 || amount > MAX_BALANCE) {
+    throw new ApiError(400, "Invalid transfer amount");
+  }
+
+  // 2. Convert IDs into MongoDB ObjectIds
+  const ownerId = new Types.ObjectId(userId);
+
+  const sourceAccountId = new Types.ObjectId(
+    input.sourceAccountId
+  );
+
+  const destinationAccountId = new Types.ObjectId(
+    input.destinationAccountId
+  );
+
+  // 3. Prevent self-transfer
+  if (sourceAccountId.equals(destinationAccountId)) {
+    throw new ApiError(
+      400,
+      "Cannot transfer to the same account"
+    );
+  }
+
+  // 4. Generate request hash
+  const requestHash = buildTransferRequestHash(
+    ownerId.toString(),
+    sourceAccountId.toString(),
+    destinationAccountId.toString(),
+    amount
+  );
+
+  // 5. Check existing transaction
+  const existingTransaction = await Transaction.findOne({
+    userId: ownerId,
+    idempotencyKey,
+  });
+
+  if (existingTransaction) {
+
+    if (existingTransaction.requestHash !== requestHash) {
+      throw new ApiError(
+        409,
+        "Idempotency key already used for another request"
+      );
+    }
+
+    return existingTransaction;
+  }
+
+  try {
+
+    // 6. Start atomic database transaction
+    return await mongoose.connection.transaction(
+      async (session) => {
+
+        // Recheck idempotency inside transaction
+        const duplicate = await Transaction.findOne({
+          userId: ownerId,
+          idempotencyKey,
+        }).session(session);
+
+        if (duplicate) {
+
+          if (duplicate.requestHash !== requestHash) {
+            throw new ApiError(
+              409,
+              "Idempotency key already used for another request"
+            );
+          }
+
+          return duplicate;
+        }
+
+        // 7. Debit sender account
+        const sender = await Account.findOneAndUpdate(
+          {
+            _id: sourceAccountId,
+            userId: ownerId,
+            status: "ACTIVE",
+            balance: {
+              $gte: amount,
+              $lte: MAX_BALANCE,
+            },
+          },
+          {
+            $inc: {
+              balance: -amount,
+            },
+          },
+          {
+            session,
+            returnDocument: "after",
+          }
+        );
+
+        if (!sender) {
+          throw new ApiError(
+            409,
+            "Sender account unavailable or insufficient balance"
+          );
+        }
+
+        // 8. Credit receiver account
+        const receiver = await Account.findOneAndUpdate(
+          {
+            _id: destinationAccountId,
+            status: "ACTIVE",
+            balance: {
+              $gte: 0,
+              $lte: MAX_BALANCE - amount,
+            },
+          },
+          {
+            $inc: {
+              balance: amount,
+            },
+          },
+          {
+            session,
+            returnDocument: "after",
+          }
+        );
+
+        if (!receiver) {
+          throw new ApiError(
+            409,
+            "Receiver account unavailable or balance limit exceeded"
+          );
+        }
+
+        // 9. Create transaction record
+        const [transaction] = await Transaction.create(
+          [
+            {
+              userId: ownerId,
+              type: "TRANSFER",
+              sourceAccountId,
+              destinationAccountId,
+              amount,
+              currency: "INR",
+              idempotencyKey,
+              requestHash,
+              status: "COMPLETED",
+            },
+          ],
+          { session }
+        );
+
+        if (!transaction) {
+          throw new Error("Transaction creation failed");
+        }
+
+        // 10. Create double-entry ledger
+        await LedgerEntry.create(
+          [
+            {
+              transactionId: transaction._id,
+              accountKind: "CUSTOMER",
+              accountId: sourceAccountId,
+              direction: "DEBIT",
+              amount,
+              currency: "INR",
+            },
+            {
+              transactionId: transaction._id,
+              accountKind: "CUSTOMER",
+              accountId: destinationAccountId,
+              direction: "CREDIT",
+              amount,
+              currency: "INR",
+            },
+          ],
+          {
+            session,
+            ordered: true,
+          }
+        );
+        await createTransactionEvent(transaction._id, session);
+
+        return transaction;
+      }
+    );
+
+  } catch (error) {
+
+    // Recover an already committed matching request
+    const committed = await Transaction.findOne({
+      userId: ownerId,
+      idempotencyKey,
+    });
+
+    if (committed) {
+
+      if (committed.requestHash !== requestHash) {
+        throw new ApiError(
+          409,
+          "Idempotency key already used for another request"
+        );
+      }
+
+      return committed;
+    }
+
+    throw error;
+  }
+}
+
+
+export async function getTransactionHistory(
+  userId: string,
+  input: TransactionHistoryInput
+) {
+  const ownerId = new Types.ObjectId(userId);
+
+  const accounts = await Account.find({
+    userId: ownerId,
+  }).select("_id");
+
+  let accountIds = accounts.map(
+    (account) => account._id
+  );
+
+  if (input.accountId) {
+    const selectedAccount = accountIds.find(
+      (id) => id.equals(input.accountId)
+    );
+
+    if (!selectedAccount) {
+      throw new ApiError(404, "Account not found");
+    }
+
+    accountIds = [selectedAccount];
+  }
+
+  const conditions: Record<string, unknown>[] = [];
+
+  // Ownership and direction filter
+  if (input.direction === "INCOMING") {
+    conditions.push({
+      destinationAccountId: { $in: accountIds },
+    });
+  } else if (input.direction === "OUTGOING") {
+    conditions.push({
+      sourceAccountId: { $in: accountIds },
+    });
+  } else {
+    conditions.push({
+      $or: [
+        {
+          sourceAccountId: { $in: accountIds },
+        },
+        {
+          destinationAccountId: { $in: accountIds },
+        },
+      ],
+    });
+  }
+
+  // Transaction type filter
+  if (input.type) {
+    conditions.push({
+      type: input.type,
+    });
+  }
+
+  // Date range filter
+  if (input.fromDate || input.toDate) {
+    const dateFilter: Record<string, Date> = {};
+
+    if (input.fromDate) {
+      dateFilter.$gte = new Date(input.fromDate);
+    }
+
+    if (input.toDate) {
+      dateFilter.$lte = new Date(input.toDate);
+    }
+
+    conditions.push({
+      createdAt: dateFilter,
+    });
+  }
+
+  const sortOrder = input.sort === "asc" ? 1 : -1;
+
+  // Cursor-based pagination
+  if (input.cursor) {
+    const cursor = decodeCursor(input.cursor);
+
+    const operator =
+      sortOrder === 1 ? "$gt" : "$lt";
+
+    conditions.push({
+      $or: [
+        {
+          createdAt: {
+            [operator]: cursor.createdAt,
+          },
+        },
+        {
+          createdAt: cursor.createdAt,
+          _id: {
+            [operator]: cursor.id,
+          },
+        },
+      ],
+    });
+  }
+
+  const transactions = await Transaction.find({
+    $and: conditions,
+  })
+    .sort({
+      createdAt: sortOrder,
+      _id: sortOrder,
+    })
+    .limit(input.limit + 1)
+    .select(
+      "_id type sourceAccountId destinationAccountId " +
+      "amount currency status createdAt"
+    )
+    .lean();
+
+  const hasMore = transactions.length > input.limit;
+
+  const results = transactions.slice(0, input.limit);
+
+  const lastTransaction = results[results.length - 1];
+
+  const nextCursor =
+    hasMore && lastTransaction
+      ? encodeCursor(
+          lastTransaction.createdAt,
+          lastTransaction._id.toString()
+        )
+      : null;
+
+  return {
+    transactions: results,
+    pagination: {
+      limit: input.limit,
+      hasMore,
+      nextCursor,
+    },
+  };
+}
+
+
+
+export async function getTransactionById(
+  userId: string,
+  transactionId: string
+) {
+  const accounts = await Account.find({
+    userId: new Types.ObjectId(userId),
+  }).select("_id");
+
+  const accountIds = accounts.map(
+    (account) => account._id
+  );
+
+  const transaction = await Transaction.findOne({
+    _id: new Types.ObjectId(transactionId),
+
+    $or: [
+      {
+        sourceAccountId: { $in: accountIds },
+      },
+      {
+        destinationAccountId: { $in: accountIds },
+      },
+    ],
+  })
+    .select(
+      "_id type sourceAccountId destinationAccountId " +
+      "amount currency status createdAt"
+    )
+    .lean();
+
+  if (!transaction) {
+    throw new ApiError(404, "Transaction not found");
+  }
+
+  return transaction;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\transactions\transaction.types.ts
+========================================
+
+import type { Types } from "mongoose";
+
+export const TRANSACTION_TYPES = [
+  "DEPOSIT",
+  "WITHDRAWAL",
+  "TRANSFER",
+] as const;
+
+export const TRANSACTION_STATUSES = [
+  "COMPLETED",
+] as const;
+
+export type TransactionType =
+  (typeof TRANSACTION_TYPES)[number];
+
+export type TransactionStatus =
+  (typeof TRANSACTION_STATUSES)[number];
+
+export interface ITransaction {
+  userId: Types.ObjectId;
+
+  type: TransactionType;
+
+  sourceAccountId: Types.ObjectId | null;
+  destinationAccountId: Types.ObjectId | null;
+
+  amount: number;
+  currency: "INR";
+
+  idempotencyKey: string;
+  requestHash: string;
+
+  status: TransactionStatus;
+
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\transactions\transaction.validation.ts
+========================================
+
+import { z } from "zod";
+
+import { accountIdSchema } from "../account/account.validation.js";
+
+export const depositSchema = z.object({
+  accountId: accountIdSchema,
+
+  amount: z.string().regex(
+    /^(0|[1-9]\d*)(\.\d{1,2})?$/,
+    "Amount must be a valid rupee amount"
+  ),
+}).strict();
+
+export type DepositInput = z.infer<typeof depositSchema>;
+
+export const withdrawalSchema = z.object({
+  accountId: accountIdSchema,
+
+  amount: z.string().regex(
+    /^(0|[1-9]\d*)(\.\d{1,2})?$/,
+    "Amount must be a valid rupee amount"
+  ),
+}).strict();
+
+export type WithdrawalInput =
+  z.infer<typeof withdrawalSchema>;
+
+
+  export const transferSchema = z.object({
+  sourceAccountId: accountIdSchema,
+
+  destinationAccountId: accountIdSchema,
+
+  amount: z.string().regex(
+    /^(0|[1-9]\d*)(\.\d{1,2})?$/,
+    "Amount must be a valid rupee amount"
+  ),
+})
+.strict()
+.refine(
+  (data) =>
+    data.sourceAccountId.toLowerCase() !==
+    data.destinationAccountId.toLowerCase(),
+  {
+    message: "Cannot transfer to the same account",
+    path: ["destinationAccountId"],
+  }
+);
+
+export type TransferInput = z.infer<typeof transferSchema>;
+
+
+export const transactionHistorySchema = z
+  .object({
+    limit: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .default(20),
+
+    cursor: z.string().min(1).max(512).optional(),
+
+    type: z.enum([
+      "DEPOSIT",
+      "WITHDRAWAL",
+      "TRANSFER",
+    ]).optional(),
+
+    accountId: accountIdSchema.optional(),
+
+    direction: z.enum([
+      "INCOMING",
+      "OUTGOING",
+    ]).optional(),
+
+    sort: z.enum([
+      "asc",
+      "desc",
+    ]).default("desc"),
+
+    fromDate: z.string().datetime().optional(),
+
+    toDate: z.string().datetime().optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      !data.fromDate ||
+      !data.toDate ||
+      new Date(data.fromDate) <= new Date(data.toDate),
+    {
+      message: "fromDate must be before or equal to toDate",
+      path: ["fromDate"],
+    }
+  );
+
+export type TransactionHistoryInput =
+  z.infer<typeof transactionHistorySchema>;
+
+export const transactionIdSchema = z
+  .string()
+  .regex(/^[a-fA-F0-9]{24}$/, "Invalid transaction ID");
+
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\users\user.model.ts
+========================================
+
+import mongoose, { Schema } from "mongoose";
+
+import {
+  UserRole,
+  UserStatus
+} from "./user.types.js";
+
+import type { IUser } from "./user.types.js";
+
+const userSchema = new Schema<IUser>(
+  {
+    fullName: {
+      type: String,
+      required: true,
+      trim: true,
+      minlength: 2,
+      maxlength: 100
+    },
+
+    email: {
+      type: String,
+      required: true,
+      unique: true,
+      lowercase: true,
+      trim: true
+    },
+
+    password: {
+      type: String,
+      required: true,
+      select: false
+    },
+
+    role: {
+      type: String,
+      enum: Object.values(UserRole),
+      default: UserRole.USER
+    },
+
+    status: {
+      type: String,
+      enum: Object.values(UserStatus),
+      default: UserStatus.ACTIVE
+    },
+
+    activeAccountCount: {
+      type: Number,
+      required: true,
+      default: 0,
+      min: 0,
+      max: 5,
+      validate: {
+        validator: Number.isInteger,
+        message: "Account count must be an integer"
+      }
+    }
+  },
+  {
+    timestamps: true,
+    versionKey: false
+  }
+);
+
+export const User = mongoose.model<IUser>(
+  "User",
+  userSchema
+);
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\modules\users\user.types.ts
+========================================
+export enum UserRole {
+  USER = "USER",
+  ADMIN = "ADMIN",
+  AUDITOR = "AUDITOR"
+}
+
+export enum UserStatus {
+  ACTIVE = "ACTIVE",
+  SUSPENDED = "SUSPENDED"
+}
+
+export interface IUser {
+  fullName: string;
+  email: string;
+  password: string;
+  role: UserRole;
+  status: UserStatus;
+
+  // Number of open accounts (ACTIVE + FROZEN)
+  activeAccountCount: number;
+
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\queues\queue.names.ts
+========================================
+export const QUEUE_NAMES = {
+  NOTIFICATIONS: "finledger-notifications",
+  STATEMENTS: "finledger-statements",
+} as const;
+
+export const JOB_NAMES = {
+  TRANSACTION_NOTIFICATION: "transaction-notification",
+  GENERATE_STATEMENT: "generate-statement",
+} as const;
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\queues\queue.service.ts
+========================================
+import { Queue } from "bullmq";
+import type { Redis } from "ioredis";
+import { createQueueConnection } from "../config/queueRedis.js";
+import { QUEUE_NAMES, JOB_NAMES } from "./queue.names.js";
+
+interface NotificationJob {
+  eventId: string;
+  transactionId: string;
+}
+
+interface StatementJob {
+  statementId: string;
+}
+
+let connection: Redis | undefined;
+
+let notificationQueue: Queue<NotificationJob> | undefined;
+let statementQueue: Queue<StatementJob> | undefined;
+
+function getConnection() {
+  connection ??= createQueueConnection();
+  return connection;
+}
+
+const defaultJobOptions = {
+  attempts: 5,
+  backoff: {
+    type: "exponential" as const,
+    delay: 2000,
+  },
+  removeOnComplete: {
+    age: 86400,
+    count: 1000,
+  },
+  removeOnFail: {
+    age: 604800,
+    count: 1000,
+  },
+};
+
+export function getNotificationQueue() {
+  notificationQueue ??= new Queue<NotificationJob>(
+    QUEUE_NAMES.NOTIFICATIONS,
+    {
+      connection: getConnection(),
+      defaultJobOptions,
+    }
+  );
+
+  return notificationQueue;
+}
+
+export function getStatementQueue() {
+  statementQueue ??= new Queue<StatementJob>(
+    QUEUE_NAMES.STATEMENTS,
+    {
+      connection: getConnection(),
+      defaultJobOptions,
+    }
+  );
+
+  return statementQueue;
+}
+
+export async function enqueueNotification(
+  data: NotificationJob
+) {
+  return getNotificationQueue().add(
+    JOB_NAMES.TRANSACTION_NOTIFICATION,
+    data,
+    {
+      jobId: `notification-${data.eventId}`,
+    }
+  );
+}
+
+export async function enqueueStatement(
+  data: StatementJob
+) {
+  return getStatementQueue().add(
+    JOB_NAMES.GENERATE_STATEMENT,
+    data,
+    {
+      jobId: `statement-${data.statementId}`,
+    }
+  );
+}
+
+export async function closeQueues() {
+  try {
+    await Promise.allSettled([
+      notificationQueue?.close(),
+      statementQueue?.close(),
+    ]);
+  } finally {
+    connection?.disconnect();
+
+    notificationQueue = undefined;
+    statementQueue = undefined;
+    connection = undefined;
+  }
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\scripts\check-redis.ts
+========================================
+import {
+  getRedis,
+  disconnectRedis,
+} from "../config/redis.js";
+
+import { env } from "../config/env.js";
+
+async function main() {
+  try {
+    console.log("Redis enabled:", env.REDIS_ENABLED);
+    console.log("Redis URL configured:", !!env.REDIS_URL);
+
+    const redis = getRedis();
+
+    if (!redis) {
+      throw new Error("Redis client unavailable");
+    }
+
+    redis.on("error", (error) => {
+      console.error("Redis error:", error.message);
+    });
+
+    console.log("Redis initial status:", redis.status);
+
+    if (redis.status === "wait") {
+      await redis.connect();
+    }
+
+    console.log("Redis current status:", redis.status);
+
+    const response = await redis.ping();
+
+    console.log("Redis response:", response);
+
+    if (response !== "PONG") {
+      throw new Error("Unexpected Redis response");
+    }
+
+    console.log("Redis health check passed");
+
+  } catch (error) {
+    console.error("Redis health check failed:", error);
+    process.exitCode = 1;
+
+  } finally {
+    await disconnectRedis();
+  }
+}
+
+void main();
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\scripts\migrate-account-counts.ts
+========================================
+
+import mongoose from "mongoose";
+
+import { env } from "../config/env.js";
+import { User } from "../modules/users/user.model.js";
+import { Account } from "../modules/account/account.model.js";
+
+async function migrateAccountCounts() {
+  await mongoose.connect(env.MONGODB_URI);
+
+  try {
+    const users = await User.find().select("_id");
+
+    for (const user of users) {
+      const count = await Account.countDocuments({
+        userId: user._id,
+        status: { $in: ["ACTIVE", "FROZEN"] },
+      });
+
+      if (count > 5) {
+        throw new Error(
+          `User ${user._id} already has ${count} open accounts`
+        );
+      }
+
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { activeAccountCount: count } }
+      );
+
+      console.log(`Migrated ${user._id}: ${count}`);
+    }
+
+    console.log("Account counter migration completed");
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+migrateAccountCounts().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\scripts\verify-account-counts.ts
+========================================
+
+import mongoose from "mongoose";
+import { env } from "../config/env.js";
+import { User } from "../modules/users/user.model.js";
+import { Account } from "../modules/account/account.model.js";
+
+async function main() {
+  if (process.env.NODE_ENV !== "test") {
+    throw new Error("This verification must run in test mode");
+  }
+
+  const databaseName = new URL(env.MONGODB_URI)
+    .pathname.replace(/^\//, "");
+
+  if (databaseName !== "finledger_test") {
+    throw new Error("Unsafe database selected");
+  }
+
+  await mongoose.connect(env.MONGODB_URI);
+
+  try {
+    const users = await User.find().select(
+      "_id activeAccountCount"
+    );
+
+    let mismatches = 0;
+
+    for (const user of users) {
+      const actual = await Account.countDocuments({
+        userId: user._id,
+        status: { $in: ["ACTIVE", "FROZEN"] },
+      });
+
+      if (actual !== user.activeAccountCount) {
+        mismatches++;
+
+        console.error("Counter mismatch:", {
+          userId: user._id.toString(),
+          expected: actual,
+          stored: user.activeAccountCount,
+        });
+      }
+    }
+
+    console.log("Users checked:", users.length);
+    console.log("Counter mismatches:", mismatches);
+
+    if (mismatches > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    await mongoose.disconnect();
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\types\express.d.ts
+========================================
+import type {
+  UserRole
+} from "../modules/users/user.types.js";
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: {
+        id: string;
+        email: string;
+        role: UserRole;
+      };
+    }
+  }
+}
+
+export {};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\accountNumber.ts
+========================================
+import { randomInt } from "node:crypto";
+
+const ACCOUNT_NUMBER_PREFIX = "91";
+
+export function generateAccountNumber(): string {
+  const randomPart = randomInt(
+    0,
+    100_000_000_000
+  )
+    .toString()
+    .padStart(11, "0");
+
+  return `${ACCOUNT_NUMBER_PREFIX}${randomPart}`;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\ApiError.ts
+========================================
+export class ApiError extends Error {
+  public readonly statusCode: number;
+  public readonly success: boolean;
+  public readonly errors: unknown[];
+
+  constructor(
+    statusCode: number,
+    message: string = "Something went wrong",
+    errors: unknown[] = []
+  ) {
+    super(message);
+
+    this.name = "ApiError";
+    this.statusCode = statusCode;
+    this.success = false;
+    this.errors = errors;
+
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\ApiResponse.ts
+========================================
+export class ApiResponse<T> {
+  public readonly success: boolean;
+
+  constructor(
+    public readonly statusCode: number,
+    public readonly data: T,
+    public readonly message: string = "Success"
+  ) {
+    this.success = statusCode < 400;
+  }
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\asyncHandler.ts
+========================================
+import type {
+  Request,
+  Response,
+  NextFunction,
+  RequestHandler
+} from "express";
+
+type AsyncController = (
+  req: Request,
+  res: Response,
+  next: NextFunction
+) => Promise<unknown>;
+
+export const asyncHandler = (
+  handler: AsyncController
+): RequestHandler => {
+  return (req, res, next) => {
+    Promise.resolve(handler(req, res, next))
+      .catch(next);
+  };
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\cache.ts
+========================================
+
+import { getRedis } from "../config/redis.js";
+
+export async function getCache<T>(
+  key: string
+): Promise<T | null> {
+  const redis = getRedis();
+
+  if (!redis || redis.status !== "ready") {
+    return null;
+  }
+
+  try {
+    const value = await redis.get(key);
+
+    if (value === null) {
+      return null;
+    }
+
+    return JSON.parse(value) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function setCache<T>(
+  key: string,
+  value: T,
+  ttl: number = 60
+): Promise<boolean> {
+  const redis = getRedis();
+
+  if (!redis || redis.status !== "ready") {
+    return false;
+  }
+
+  if (!Number.isInteger(ttl) || ttl <= 0) {
+    return false;
+  }
+
+  try {
+    await redis.set(
+      key,
+      JSON.stringify(value),
+      "EX",
+      ttl
+    );
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteCache(
+  ...keys: string[]
+): Promise<boolean> {
+  const redis = getRedis();
+
+  if (!redis || redis.status !== "ready") {
+    return false;
+  }
+
+  if (keys.length === 0) {
+    return true;
+  }
+
+  try {
+    await redis.del(...keys);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function getOrSetCache<T>(
+  key: string,
+  fetcher: () => Promise<T>,
+  ttl: number = 60
+): Promise<T> {
+  const cached = await getCache<T>(key);
+
+  if (cached !== null) {
+    return cached;
+  }
+
+  const data = await fetcher();
+
+  if (data !== null && data !== undefined) {
+    await setCache(key, data, ttl);
+  }
+
+  return data;
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\cacheKeys.ts
+========================================
+
+const PREFIX = "finledger:v1";
+
+export const CacheKeys = {
+  accountMetadata: (
+    userId: string,
+    accountId: string
+  ) =>
+    `${PREFIX}:user:${userId}:account:${accountId}:metadata`,
+
+  dashboard: (userId: string) =>
+    `${PREFIX}:user:${userId}:dashboard`,
+
+  rateLimit: (scope: string) =>
+    `${PREFIX}:rate-limit:${scope}:`,
+};
+
+export const CacheTTL = {
+  ACCOUNT_METADATA: 60,
+  DASHBOARD: 30,
+} as const;
+
+
+export function dashboardCacheKeys(
+  ...userIds: string[]
+): string[] {
+  return [...new Set(userIds)].map(
+    (userId) => CacheKeys.dashboard(userId)
+  );
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\cookie.ts
+========================================
+import type { CookieOptions } from "express";
+import { env } from "../config/env.js";
+
+export const REFRESH_TOKEN_COOKIE = "refreshToken";
+
+export const REFRESH_TOKEN_TTL =
+  7 * 24 * 60 * 60 * 1000;
+
+export const refreshCookieOptions: CookieOptions = {
+  httpOnly: true,
+  secure: env.NODE_ENV === "production",
+  sameSite: "strict",
+  path: "/api/v1/auth"
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\cursor.ts
+========================================
+
+import { Types } from "mongoose";
+import { ApiError } from "./ApiError.js";
+
+interface CursorData {
+  createdAt: string;
+  id: string;
+}
+
+export function encodeCursor(
+  createdAt: Date,
+  id: string
+): string {
+  const data: CursorData = {
+    createdAt: createdAt.toISOString(),
+    id,
+  };
+
+  return Buffer.from(
+    JSON.stringify(data)
+  ).toString("base64url");
+}
+
+export function decodeCursor(cursor: string) {
+  try {
+    const data = JSON.parse(
+      Buffer.from(cursor, "base64url").toString("utf8")
+    ) as CursorData;
+
+    if (
+      typeof data.id !== "string" ||
+      !/^[a-fA-F0-9]{24}$/.test(data.id) ||
+      typeof data.createdAt !== "string"
+    ) {
+      throw new Error("Invalid cursor");
+    }
+
+    const createdAt = new Date(data.createdAt);
+
+    if (Number.isNaN(createdAt.getTime())) {
+      throw new Error("Invalid cursor date");
+    }
+
+    return {
+      createdAt,
+      id: new Types.ObjectId(data.id),
+    };
+  } catch {
+    throw new ApiError(400, "Invalid pagination cursor");
+  }
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\jwt.ts
+========================================
+import jwt from "jsonwebtoken";
+import { createHash, randomUUID } from "node:crypto";
+import { env } from "../config/env.js";
+
+export const generateAccessToken = (
+  userId: string
+): string => {
+  return jwt.sign(
+    {
+      sub: userId
+    },
+    env.JWT_ACCESS_SECRET,
+    {
+      algorithm: "HS256",
+      expiresIn: "15m"
+    }
+  );
+};
+
+export const generateRefreshToken = (
+  userId: string
+): string => {
+  return jwt.sign(
+    {
+      sub: userId,
+      jti: randomUUID()
+    },
+    env.JWT_REFRESH_SECRET,
+    {
+      algorithm: "HS256",
+      expiresIn: "7d"
+    }
+  );
+};
+
+export const verifyAccessToken = (token: string) => {
+  return jwt.verify(
+    token,
+    env.JWT_ACCESS_SECRET,
+    {
+      algorithms: ["HS256"]
+    }
+  );
+};
+
+export const verifyRefreshToken = (token: string) => {
+  return jwt.verify(
+    token,
+    env.JWT_REFRESH_SECRET,
+    {
+      algorithms: ["HS256"]
+    }
+  );
+};
+
+export const hashToken = (token: string): string => {
+  return createHash("sha256")
+    .update(token)
+    .digest("hex");
+};
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\logger.ts
+========================================
+import pino from "pino";
+
+const isDevelopment =
+  process.env.NODE_ENV === "development";
+
+export const logger = pino({
+  level:
+    process.env.NODE_ENV === "test"
+      ? "silent"
+      : process.env.LOG_LEVEL || "info",
+
+  base: {
+    service: "finledger-api",
+    environment:
+      process.env.NODE_ENV || "development",
+  },
+
+  timestamp: pino.stdTimeFunctions.isoTime,
+
+  redact: {
+    paths: [
+      "password",
+      "accessToken",
+      "refreshToken",
+      "authorization",
+      "cookie",
+      "req.headers.authorization",
+      "req.headers.cookie",
+      "res.headers['set-cookie']",
+      "req.body.password",
+      "req.body.refreshToken",
+    ],
+    censor: "[REDACTED]",
+  },
+
+  ...(isDevelopment
+    ? {
+        transport: {
+          target: "pino-pretty",
+          options: {
+            colorize: true,
+            translateTime: "SYS:standard",
+            ignore: "pid,hostname",
+          },
+        },
+      }
+    : {}),
+});
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\utils\money.ts
+========================================
+export const PAISE_PER_RUPEE = 100;
+
+export const MAX_BALANCE = 1_000_000_000;
+
+export function isValidMoney(amount: number): boolean {
+  return(
+    Number.isSafeInteger(amount) &&
+    amount >= 0 &&
+    amount <= MAX_BALANCE
+  );
+}
+
+export function rupeesToPaise(amount: string): number {
+  const value = amount.trim();
+
+  if (!/^\d+(\.\d{1,2})?$/.test(value)) {
+    throw new Error("Invalid rupee amount");
+  }
+
+  const [rupees, fraction = ""] = value.split(".");
+
+  const paise =
+    Number(rupees) * PAISE_PER_RUPEE +
+    Number(fraction.padEnd(2, "0"));
+
+  if (!isValidMoney(paise)) {
+    throw new Error("Amount exceeds permitted limits");
+  }
+
+  return paise;
+}
+
+export function paiseToRupees(amount: number): number {
+  if (!isValidMoney(amount)) {
+    throw new Error("Invalid monetary amount");
+  }
+
+  return amount / PAISE_PER_RUPEE;
+}
+
+export function formatMoney(amount: number): string {
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(paiseToRupees(amount));
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\workers\notification.worker.ts
+========================================
+
+import { Worker } from "bullmq";
+
+import { createQueueConnection } from "../config/queueRedis.js";
+import { QUEUE_NAMES, JOB_NAMES } from "../queues/queue.names.js";
+import {
+  processTransactionNotification,
+} from "../modules/notifications/notification.service.js";
+
+interface NotificationJob {
+  eventId: string;
+  transactionId: string;
+}
+
+export function createNotificationWorker() {
+  const connection = createQueueConnection(true);
+
+  const worker = new Worker<NotificationJob>(
+    QUEUE_NAMES.NOTIFICATIONS,
+
+    async job => {
+      if (job.name !== JOB_NAMES.TRANSACTION_NOTIFICATION) {
+        throw new Error("Unsupported notification job");
+      }
+
+      await processTransactionNotification(
+        job.data.eventId,
+        job.data.transactionId
+      );
+    },
+
+    {
+      connection,
+      concurrency: 3,
+    }
+  );
+
+  worker.on("completed", job => {
+    console.log(`Notification job completed: ${job.id}`);
+  });
+
+  worker.on("failed", job => {
+    console.error(`Notification job failed: ${job?.id}`);
+  });
+
+  worker.on("error", () => {
+    console.error("Notification worker error");
+  });
+
+  return {
+    worker,
+
+    async close() {
+      try {
+        await worker.close();
+      } finally {
+        connection.disconnect();
+      }
+    },
+  };
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\workers\statement.worker.ts
+========================================
+import { Worker } from "bullmq";
+
+import { createQueueConnection } from "../config/queueRedis.js";
+import { QUEUE_NAMES, JOB_NAMES } from "../queues/queue.names.js";
+
+import { Statement } from "../modules/statements/statement.model.js";
+
+import {
+  generateStatement,
+} from "../modules/statements/statement.service.js";
+
+interface StatementJob {
+  statementId: string;
+}
+
+export function createStatementWorker() {
+  const connection = createQueueConnection(true);
+
+  const worker = new Worker<StatementJob>(
+    QUEUE_NAMES.STATEMENTS,
+
+    async job => {
+      if (job.name !== JOB_NAMES.GENERATE_STATEMENT) {
+        throw new Error("Unsupported statement job");
+      }
+
+      try {
+        await generateStatement(job.data.statementId);
+      } catch (error) {
+        const finalAttempt =
+          job.attemptsMade + 1 >=
+          (job.opts.attempts ?? 1);
+
+        if (finalAttempt) {
+          await Statement.updateOne(
+            {
+              _id: job.data.statementId,
+              status: { $in: ["PENDING", "PROCESSING"] },
+            },
+            {
+              $set: {
+                status: "FAILED",
+                error: "Statement generation failed",
+              },
+            }
+          );
+        }
+
+        throw error;
+      }
+    },
+
+    {
+      connection,
+      concurrency: 1,
+    }
+  );
+
+  worker.on("completed", job => {
+    console.log(`Statement job completed: ${job.id}`);
+  });
+
+  worker.on("failed", job => {
+    console.error(`Statement job failed: ${job?.id}`);
+  });
+
+  worker.on("error", () => {
+    console.error("Statement worker error");
+  });
+
+  return {
+    worker,
+
+    async close() {
+      try {
+        await worker.close();
+      } finally {
+        connection.disconnect();
+      }
+    },
+  };
+}
+
+========================================
+FILE: C:\Users\lokes\OneDrive\Desktop\FinLedger\server\src\workers\worker.ts
+========================================
+import process from "node:process";
+import mongoose from "mongoose";
+
+import { env } from "../config/env.js";
+import { connectDatabase } from "../config/database.js";
+
+import { Notification } from "../modules/notifications/notification.model.js";
+import { OutboxEvent } from "../modules/outbox/outbox.model.js";
+import { Statement } from "../modules/statements/statement.model.js";
+
+import { createNotificationWorker } from "./notification.worker.js";
+import { createStatementWorker } from "./statement.worker.js";
+
+import {
+  startOutboxPublisher,
+  stopOutboxPublisher,
+} from "../modules/outbox/outbox.publisher.js";
+
+import {
+  startStatementPublisher,
+  stopStatementPublisher,
+} from "../modules/statements/statement.publisher.js";
+
+import { closeQueues } from "../queues/queue.service.js";
+
+let notificationWorker:
+  ReturnType<typeof createNotificationWorker> | undefined;
+
+let statementWorker:
+  ReturnType<typeof createStatementWorker> | undefined;
+
+let shuttingDown = false;
+
+async function shutdown(exitCode = 0) {
+  if (shuttingDown) return;
+
+  shuttingDown = true;
+
+  console.log("Shutting down workers...");
+
+  const timeout = setTimeout(() => {
+    process.exit(1);
+  }, 30_000);
+
+  timeout.unref();
+
+  try {
+    await Promise.all([
+      stopOutboxPublisher(),
+      stopStatementPublisher(),
+    ]);
+
+    await Promise.all([
+      notificationWorker?.close(),
+      statementWorker?.close(),
+    ]);
+
+    await closeQueues();
+
+    await mongoose.disconnect();
+
+    process.exitCode = exitCode;
+  } catch {
+    process.exitCode = 1;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function startWorkers() {
+  if (!env.QUEUE_ENABLED) {
+    throw new Error("Background queues are disabled");
+  }
+
+  await connectDatabase();
+
+  await Promise.all([
+    OutboxEvent.init(),
+    Notification.init(),
+    Statement.init(),
+  ]);
+
+  notificationWorker = createNotificationWorker();
+
+  statementWorker = createStatementWorker();
+
+  await Promise.all([
+    notificationWorker.worker.waitUntilReady(),
+    statementWorker.worker.waitUntilReady(),
+  ]);
+
+  startOutboxPublisher();
+
+  startStatementPublisher();
+
+  console.log("FinLedger background workers started");
+}
+
+process.once("SIGINT", () => {
+  void shutdown();
+});
+
+process.once("SIGTERM", () => {
+  void shutdown();
+});
+
+void startWorkers().catch(() => {
+  console.error("Worker startup failed");
+  void shutdown(1);
+});
+{
+  "name": "server",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand",
+    "test:watch": "node --experimental-vm-modules node_modules/jest/bin/jest.js --watch",
+    "test:coverage": "node --experimental-vm-modules node_modules/jest/bin/jest.js --coverage --runInBand",
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "worker:dev": "tsx watch src/workers/worker.ts",
+    "worker:start": "node dist/workers/worker.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "bullmq": "^6.7.10",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "helmet": "^8.3.0",
+    "ioredis": "^6.1.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.12.2",
+    "pdfkit": "^0.21.0",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
+    "rate-limit-redis": "^6.0.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@jest/globals": "^29.7.0",
+    "@types/bcrypt": "^6.0.0",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jest": "^29.5.14",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^26.6.6",
+    "@types/pdfkit": "^0.17.7",
+    "@types/supertest": "^7.2.1",
+    "eslint": "^10.15.0",
+    "jest": "^29.7.0",
+    "pino-pretty": "^13.2.0",
+    "prettier": "^3.10.1",
+    "supertest": "^7.3.2",
+    "ts-jest": "^29.4.15",
+    "tsx": "^4.23.15",
+    "typescript": "5.9.3"
+  }
+}

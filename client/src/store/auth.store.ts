@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import axios from "axios";
-
+import { queryClient } from "../lib/queryClient";
 import { authApi } from "../api/auth.api";
 import { tokenManager } from "../api/tokenManager";
 import { refreshAccessToken } from "../api/refresh";
@@ -55,6 +55,9 @@ export const useAuthStore = create<AuthState>(
 
       try {
         const data = await authApi.login(payload);
+        void queryClient.cancelQueries();
+queryClient.clear();
+
 
         tokenManager.setToken(data.accessToken);
 
@@ -161,15 +164,18 @@ export const useAuthStore = create<AuthState>(
     },
 
     // Clear authentication session
-    clearSession: () => {
-      tokenManager.clearToken();
+clearSession: () => {
+  tokenManager.clearToken();
 
-      set({
-        user: null,
-        isAuthenticated: false,
-        error: null,
-      });
-    },
+  void queryClient.cancelQueries();
+  queryClient.clear();
+
+  set({
+    user: null,
+    isAuthenticated: false,
+    error: null,
+  });
+},
 
     // Clear error message
     clearError: () => {

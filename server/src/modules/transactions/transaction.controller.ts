@@ -7,7 +7,9 @@ import type {
 import { asyncHandler } from "../../utils/asyncHandler.js";
 import { ApiError } from "../../utils/ApiError.js";
 import { ApiResponse } from "../../utils/ApiResponse.js";
-
+import {
+  reconcileTransaction,
+} from "./transaction.reconciliation.js";
 import {
   depositSchema,
   withdrawalSchema,
@@ -251,3 +253,37 @@ export const getTransactionByIdController =
     );
   });
 
+export const reconcileTransactionController =
+  asyncHandler(async (req, res) => {
+    if (!req.user) {
+      throw new ApiError(
+        401,
+        "Authentication required"
+      );
+    }
+
+    const key = req.get("Idempotency-Key");
+
+    if (
+      !key ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(key)
+    ) {
+      throw new ApiError(
+        400,
+        "Invalid idempotency key"
+      );
+    }
+
+    const result = await reconcileTransaction(
+      req.user.id,
+      key
+    );
+
+    res.status(200).json(
+      new ApiResponse(
+        200,
+        result,
+        "Transaction reconciliation completed"
+      )
+    );
+  });

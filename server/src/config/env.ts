@@ -56,6 +56,16 @@ const envSchema = z.object({
       message: "Queue Redis URL is required when queues are enabled",
     });
   }
+
+  if (data.JWT_ACCESS_SECRET === data.JWT_REFRESH_SECRET) {
+  ctx.addIssue({
+    code: "custom",
+    path: ["JWT_REFRESH_SECRET"],
+    message: "Access and refresh token secrets must be different",
+  });
+}
+
+
 });
 
 const result = envSchema.safeParse(process.env);

@@ -1,11 +1,13 @@
-
 import { randomUUID } from "node:crypto";
+
 import { OutboxEvent } from "./outbox.model.js";
+
 import {
   enqueueNotification,
   getNotificationQueue,
 } from "../../queues/queue.service.js";
-import type { IOutboxEvent } from "./outbox.types.js";
+
+import { logger } from "../../utils/logger.js";
 
 const LOCK_DURATION = 60_000;
 const MAX_ATTEMPTS = 10;
@@ -17,7 +19,6 @@ export async function publishNextEvent(): Promise<boolean> {
 
   const event = await OutboxEvent.findOneAndUpdate(
     {
-      attempts: { $lt: MAX_ATTEMPTS },
       $or: [
         {
           status: "PENDING",
@@ -30,7 +31,9 @@ export async function publishNextEvent(): Promise<boolean> {
         {
           status: "PUBLISHED",
           publishedAt: {
-            $lte: new Date(Date.now() - RECONCILE_AFTER),
+            $lte: new Date(
+              Date.now() - RECONCILE_AFTER
+            ),
           },
         },
       ],
@@ -43,23 +46,61 @@ export async function publishNextEvent(): Promise<boolean> {
           Date.now() + LOCK_DURATION
         ),
       },
-      $inc: { attempts: 1 },
     },
     {
       returnDocument: "after",
-      sort: { createdAt: 1 },
+      sort: { updatedAt: 1 },
     }
   );
 
   if (!event) return false;
 
   const filter = {
-  _id: event._id,
-  status: "PROCESSING",
-  lockToken,
-} satisfies Partial<IOutboxEvent> & {
-  _id: typeof event._id;
-};
+    _id: event._id,
+    status: "PROCESSING" as const,
+    lockToken,
+  };
+
+  let attemptRecorded = false;
+
+  const recordAttempt = async () => {
+    const result = await OutboxEvent.updateOne(
+      {
+        ...filter,
+        attempts: { $lt: MAX_ATTEMPTS },
+      },
+      {
+        $inc: { attempts: 1 },
+      }
+    );
+
+    attemptRecorded = result.modifiedCount === 1;
+
+    return attemptRecorded;
+  };
+
+  const markPublished = async () => {
+    await OutboxEvent.updateOne(filter, {
+      $set: {
+        status: "PUBLISHED",
+        publishedAt: new Date(),
+        lockedUntil: null,
+        lockToken: null,
+        lastError: null,
+      },
+    });
+  };
+
+  const markFailed = async () => {
+    await OutboxEvent.updateOne(filter, {
+      $set: {
+        status: "FAILED",
+        lockedUntil: null,
+        lockToken: null,
+        lastError: "Retry limit reached",
+      },
+    });
+  };
 
   try {
     const eventId = event._id.toString();
@@ -73,52 +114,72 @@ export async function publishNextEvent(): Promise<boolean> {
     if (existingJob) {
       const state = await existingJob.getState();
 
+      if (
+        state !== "failed" &&
+        state !== "completed" &&
+        state !== "unknown"
+      ) {
+        await markPublished();
+        return true;
+      }
+
+      if (!(await recordAttempt())) {
+        await markFailed();
+        return true;
+      }
+
       if (state === "failed") {
         await existingJob.retry();
-      } else if (state === "completed") {
+      } else {
         await existingJob.remove();
 
         await enqueueNotification({
           eventId,
-          transactionId: event.transactionId.toString(),
+          transactionId:
+            event.transactionId.toString(),
         });
       }
     } else {
+      if (!(await recordAttempt())) {
+        await markFailed();
+        return true;
+      }
+
       await enqueueNotification({
         eventId,
-        transactionId: event.transactionId.toString(),
+        transactionId:
+          event.transactionId.toString(),
       });
     }
 
-    await OutboxEvent.updateOne(filter, {
-      $set: {
-        status: "PUBLISHED",
-        publishedAt: new Date(),
-        lockedUntil: null,
-        lockToken: null,
-        lastError: null,
-      },
-    });
+    await markPublished();
 
     return true;
-
   } catch {
-    const failed = event.attempts >= MAX_ATTEMPTS;
+    const attempts =
+      event.attempts + (attemptRecorded ? 1 : 0);
 
     const delay = Math.min(
-      1000 * 2 ** event.attempts,
+      1000 * 2 ** Math.min(attempts, 10),
       300_000
     );
 
     await OutboxEvent.updateOne(filter, {
       $set: {
-        status: failed ? "FAILED" : "PENDING",
-        nextAttemptAt: new Date(Date.now() + delay),
+        status: "PENDING",
+        nextAttemptAt: new Date(
+          Date.now() + delay
+        ),
         lockedUntil: null,
         lockToken: null,
         lastError: "Queue publishing failed",
       },
     });
+
+    logger.warn(
+      { eventId: event._id.toString() },
+      "Outbox publishing will be retried"
+    );
 
     return true;
   }
@@ -128,34 +189,6 @@ let timer: ReturnType<typeof setInterval> | undefined;
 let activeRun: Promise<void> | undefined;
 
 async function publishBatch(): Promise<void> {
-  // Recover exhausted events after their lease expires.
-  await OutboxEvent.updateMany(
-    {
-      attempts: { $gte: MAX_ATTEMPTS },
-      $or: [
-        { status: "PENDING" },
-        {
-          status: "PROCESSING",
-          lockedUntil: { $lte: new Date() },
-        },
-        {
-          status: "PUBLISHED",
-          publishedAt: {
-            $lte: new Date(Date.now() - RECONCILE_AFTER),
-          },
-        },
-      ],
-    },
-    {
-      $set: {
-        status: "FAILED",
-        lockedUntil: null,
-        lockToken: null,
-        lastError: "Retry limit reached",
-      },
-    }
-  );
-
   for (let i = 0; i < 20; i++) {
     const published = await publishNextEvent();
 
@@ -171,7 +204,7 @@ export function startOutboxPublisher() {
 
     activeRun = publishBatch()
       .catch(() => {
-        console.error("Outbox publisher failed");
+        logger.error("Outbox publisher failed");
       })
       .finally(() => {
         activeRun = undefined;
@@ -182,7 +215,7 @@ export function startOutboxPublisher() {
 
   tick();
 
-  console.log("Outbox publisher started");
+  logger.info("Outbox publisher started");
 }
 
 export async function stopOutboxPublisher() {

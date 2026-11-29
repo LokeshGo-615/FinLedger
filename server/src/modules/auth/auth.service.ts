@@ -1,5 +1,5 @@
 import bcrypt from "bcrypt";
-
+import mongoose from "mongoose";
 import { User } from "../users/user.model.js";
 import { UserStatus } from "../users/user.types.js";
 
@@ -116,7 +116,8 @@ export const refreshSession = async (
 
   if (
     typeof decoded === "string" ||
-    typeof decoded.sub !== "string"
+    typeof decoded.sub !== "string" ||
+    !mongoose.isValidObjectId(decoded.sub)
   ) {
     throw new ApiError(401, "Invalid refresh token");
   }

@@ -15,6 +15,8 @@ export interface IStatement {
   pdfData: Buffer | null;
   error: string | null;
   completedAt: Date | null;
+  lockToken: string | null;
+lockedUntil: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -71,6 +73,17 @@ const statementSchema = new Schema<IStatement>(
       type: Date,
       default: null,
     },
+    lockToken: {
+  type: String,
+  default: null,
+  select: false,
+},
+
+lockedUntil: {
+  type: Date,
+  default: null,
+  select: false,
+},
   },
   {
     timestamps: true,
@@ -87,7 +100,10 @@ statementSchema.index({
   status: 1,
   updatedAt: 1,
 });
-
+statementSchema.index({
+  status: 1,
+  lockedUntil: 1,
+});
 export const Statement = model<IStatement>(
   "Statement",
   statementSchema
