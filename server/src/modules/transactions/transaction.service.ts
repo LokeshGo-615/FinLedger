@@ -5,6 +5,7 @@ import { Account } from "../account/account.model.js";
 import { Transaction } from "./transaction.model.js";
 import { LedgerEntry } from "../ledger/ledger.model.js";
 import { SYSTEM_FUNDING_ACCOUNT_ID } from "../ledger/system-ledger.js";
+import {createTransactionEvent} from "../outbox/outbox.service.js";
 import {
   MAX_BALANCE,
   rupeesToPaise,
@@ -191,6 +192,7 @@ export async function depositMoney(
     ordered: true,
   }
 );
+await createTransactionEvent(transaction._id, session);
 
         return transaction;
       }
@@ -360,6 +362,7 @@ export async function withdrawMoney(
             ordered: true,
           }
         );
+        await createTransactionEvent(transaction._id, session);
 
         return transaction;
       }
@@ -578,6 +581,7 @@ export async function transferMoney(
             ordered: true,
           }
         );
+        await createTransactionEvent(transaction._id, session);
 
         return transaction;
       }

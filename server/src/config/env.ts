@@ -1,9 +1,12 @@
+
 import dotenv from "dotenv";
 import { z } from "zod";
 import process from "node:process";
 
 dotenv.config({
-  path: process.env.NODE_ENV === "test" ? ".env.test" : ".env",
+  path: process.env.NODE_ENV === "test"
+    ? ".env.test"
+    : ".env",
 });
 
 const envSchema = z.object({
@@ -12,7 +15,7 @@ const envSchema = z.object({
   NODE_ENV: z.enum([
     "development",
     "production",
-    "test"
+    "test",
   ]).default("development"),
 
   MONGODB_URI: z.string().min(1),
@@ -24,11 +27,35 @@ const envSchema = z.object({
   JWT_REFRESH_SECRET: z.string().min(32),
 
   REDIS_ENABLED: z
-  .enum(["true", "false"])
-  .default("false")
-  .transform((value) => value === "true"),
+    .enum(["true", "false"])
+    .default("false")
+    .transform(value => value === "true"),
 
-REDIS_URL: z.string().url().optional(),
+  REDIS_URL: z.string().url().optional(),
+
+  QUEUE_ENABLED: z
+    .enum(["true", "false"])
+    .default("false")
+    .transform(value => value === "true"),
+
+  QUEUE_REDIS_URL: z.string().url().optional(),
+
+}).superRefine((data, ctx) => {
+  if (data.REDIS_ENABLED && !data.REDIS_URL) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["REDIS_URL"],
+      message: "Redis URL is required when Redis is enabled",
+    });
+  }
+
+  if (data.QUEUE_ENABLED && !data.QUEUE_REDIS_URL) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["QUEUE_REDIS_URL"],
+      message: "Queue Redis URL is required when queues are enabled",
+    });
+  }
 });
 
 const result = envSchema.safeParse(process.env);
@@ -42,6 +69,4 @@ if (!result.success) {
   process.exit(1);
 }
 
-
 export const env = result.data;
-
