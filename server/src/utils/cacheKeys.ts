@@ -1,5 +1,8 @@
+import {
+  REDIS_KEY_PREFIX
+} from "../config/redisNamespace.js";
 
-const PREFIX = "finledger:v1";
+const PREFIX = REDIS_KEY_PREFIX;
 
 export const CacheKeys = {
   accountMetadata: (
@@ -19,7 +22,6 @@ export const CacheTTL = {
   ACCOUNT_METADATA: 60,
   DASHBOARD: 30,
 } as const;
-
 
 export function dashboardCacheKeys(
   ...userIds: string[]

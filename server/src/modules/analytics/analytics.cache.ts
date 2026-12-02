@@ -1,4 +1,10 @@
-import { getOrSetCache } from "../../utils/cache.js";
+import {
+  getOrSetCache
+} from "../../utils/cache.js";
+
+import {
+  REDIS_KEY_PREFIX
+} from "../../config/redisNamespace.js";
 
 import {
   getMonthlyCashFlow,
@@ -13,7 +19,9 @@ import type {
 const ANALYTICS_TTL = 30;
 
 function getPeriodKey() {
-  return new Date().toISOString().slice(0, 7);
+  return new Date()
+    .toISOString()
+    .slice(0, 7);
 }
 
 export async function getCachedCashFlow(
@@ -21,7 +29,7 @@ export async function getCachedCashFlow(
   months: number
 ) {
   const key =
-    `finledger:v1:analytics:${userId}:` +
+    `${REDIS_KEY_PREFIX}:analytics:${userId}:` +
     `${getPeriodKey()}:cash-flow:${months}`;
 
   return getOrSetCache<MonthlyCashFlow[]>(
@@ -36,7 +44,7 @@ export async function getCachedBreakdown(
   months: number
 ) {
   const key =
-    `finledger:v1:analytics:${userId}:` +
+    `${REDIS_KEY_PREFIX}:analytics:${userId}:` +
     `${getPeriodKey()}:breakdown:${months}`;
 
   return getOrSetCache<TransactionBreakdown[]>(

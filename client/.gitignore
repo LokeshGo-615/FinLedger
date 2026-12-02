@@ -1,24 +1,19 @@
-# Dependencies
 node_modules/
+dist/
+build/
+coverage/
+logs/
+*.log
+*.tsbuildinfo
 
-# Environment variables
 .env
 .env.*
+
 !.env.example
 !.env.test.example
 
-# Build output
-dist/
-build/
-*.tsbuildinfo
-
-# Logs
-logs/
-*.log
-
-# Testing
-coverage/
-
-# Operating system
 .DS_Store
 Thumbs.db
+
+phase10-source.txt
+phase11-source.txt
