@@ -104,7 +104,7 @@ process.once("SIGTERM", () => {
   void shutdown();
 });
 
-void startWorker().catch((error: unknown) => {
+void startWorkers().catch((error: unknown) => {
   console.error(
     "ACTUAL WORKER STARTUP ERROR:",
     error instanceof Error ? error.message : "Unknown error"
