@@ -91,7 +91,10 @@ process.once("SIGTERM", () => {
   void shutdown();
 });
 
-void startServer().catch(() => {
-  console.error("Server startup failed");
+void startServer().catch((error: unknown) => {
+  console.error(
+    "ACTUAL API STARTUP ERROR:",
+    error instanceof Error ? error.message : "Unknown error"
+  );
   void shutdown(1);
 });
